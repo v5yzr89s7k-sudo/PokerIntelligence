@@ -275,8 +275,11 @@ func committedFoldFacts(_ events: [Event]) -> [CommittedFold] {
     var seen = Set<String>()
 
     for e in events {
+        let physicallyCertified = e.basis == "inferred" &&
+            (e.evidence.hasPrefix("PHYSICAL_PREFLOP_FOLD_CERTIFIED; ") ||
+             e.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "))
         guard e.kind == "action",
-              e.basis == "observed",
+              e.basis == "observed" || physicallyCertified,
               !e.hand.isEmpty else { continue }
 
         let words = e.text.split(whereSeparator: { $0.isWhitespace })
@@ -983,13 +986,21 @@ struct LocalActionCandidate: Codable, Equatable {
 }
 
 func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
-                            _ after: LocalOCRFrame) -> [LocalActionCandidate] {
+                            _ after: LocalOCRFrame,
+                            history: [LocalOCRFrame] = []) -> [LocalActionCandidate] {
     guard older.frame + 1 == before.frame, before.frame + 1 == after.frame,
           older.capture.error == nil, before.capture.error == nil,
           after.capture.error == nil,
           let hand = currentLocalHand(after.capture),
           currentLocalHand(before.capture) == hand,
           currentLocalHand(older.capture) == hand else { return [] }
+
+    func completedLabel(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        if text == "RAISER" { return "RAISE" }
+        if text == "FOLDR" { return "FOLD" }
+        return text
+    }
 
     let permitted = Set(["FOLD", "CALL", "RAISE", "BET", "CHECK", "ALL-IN"])
     let excluded = Set(["FOLD", "ANTE", "ANTER", "F100", "FOLDR", "CALL", "RAISE", "RAISER",
@@ -1021,21 +1032,68 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
         )
     }
 
+
+    // A completed label can replace another completed label without exposing
+    // the nameplate between actions.  Retain identity only across one
+    // uninterrupted same-hand seat/nameplate chain.  Current stack readings
+    // still belong to before/after; an old identity never supplies an amount.
+    func retainedPlayer(at overlay: LocalOCRLine) -> String? {
+        guard history.count >= 2,
+              history.last?.frame == before.frame,
+              history.last?.sourceFingerprint == before.sourceFingerprint,
+              history[history.count-2].frame == older.frame,
+              history[history.count-2].sourceFingerprint == older.sourceFingerprint
+        else { return nil }
+
+        let continuingLabels = Set(["CALL", "RAISE", "BET", "CHECK"])
+        var expectedFrame = before.frame
+        var candidate: String?
+        var adjacentName: String?
+
+        for row in history.reversed() {
+            guard row.frame == expectedFrame,
+                  row.capture.error == nil,
+                  currentLocalHand(row.capture) == hand
+            else { return nil }
+            expectedFrame -= 1
+
+            let plate = row.capture.lines.filter {
+                $0.confidence >= 0.8 && near($0, overlay, 0.025, 0.025)
+            }
+            guard plate.count == 1, let line = plate.first,
+                  stack(row.capture.lines, line) != nil
+            else { return nil }
+
+            let raw = line.text.trimmingCharacters(in: .whitespaces)
+            if playerName(raw) {
+                guard candidate == nil || candidate == raw else { return nil }
+                if adjacentName == raw { return raw }
+                candidate = raw
+                adjacentName = raw
+            } else {
+                // FOLD, ALL-IN, WINNER, DON'T SHOW, ANTE, unreadable text,
+                // or a missing nameplate ends this identity bridge.
+                guard continuingLabels.contains(completedLabel(raw))
+                else { return nil }
+                adjacentName = nil
+            }
+        }
+        return nil
+    }
+
     var proposed = [LocalActionCandidate]()
     for overlay in after.capture.lines {
         let rawAction = overlay.text.trimmingCharacters(in: .whitespaces).uppercased()
-        let action = rawAction == "RAISER" ? "RAISE" : rawAction
+        let action = completedLabel(rawAction)
         guard permitted.contains(action), overlay.confidence >= 0.8 else { continue }
 
         // Persistent overlays and action buttons are not new completed actions.
         guard !before.capture.lines.contains(where: {
-            let prior = $0.text.trimmingCharacters(in: .whitespaces).uppercased()
-            return (prior == action ||
-                (prior == "RAISER" && action == "RAISE")) &&
+            completedLabel($0.text) == action &&
                 near($0, overlay, 0.025, 0.025)
         }) else { continue }
 
-        let possible = before.capture.lines.compactMap { name -> (String, Decimal)? in
+        var possible = before.capture.lines.compactMap { name -> (String, Decimal)? in
             let player = name.text.trimmingCharacters(in: .whitespaces)
             guard playerName(player), name.confidence >= 0.8,
                   near(name, overlay), let amount = stack(before.capture.lines, name),
@@ -1046,13 +1104,19 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
             return (player, amount)
         }
 
+        var retainedPlate: LocalOCRLine?
+        if possible.isEmpty, let player = retainedPlayer(at: overlay),
+           let amount = stack(before.capture.lines, overlay) {
+            possible = [(player, amount)]
+            retainedPlate = overlay
+        }
         guard possible.count == 1 else { continue }
         let (player, prior) = possible[0]
 
         guard let priorName = before.capture.lines.first(where: {
             $0.text.trimmingCharacters(in: .whitespaces) == player &&
             near($0, overlay)
-        }) else { continue }
+        }) ?? retainedPlate else { continue }
 
         let following = stack(after.capture.lines, priorName)
         // Require independent quantitative confirmation for this OCR alias.
@@ -1344,7 +1408,7 @@ func roundedOriginalWager(
               distance <= 0.20
         else { return nil }
 
-        if action.overlay == "CALL" {
+        if action.overlay == "CALL" || action.overlay == "RAISE" {
             let prior = ocr[f-2].capture.lines.compactMap {
                 old -> Decimal? in
                 guard old.confidence >= 0.8,
@@ -1393,7 +1457,7 @@ func roundedOriginalWager(
     )
 }
 
-func roundedWagerAnnotation(
+func displayedRoundedWagerAnnotation(
     _ event: Event,
     candidates: [LocalActionCandidate],
     ocr: [LocalOCRFrame],
@@ -1432,7 +1496,7 @@ func roundedWagerAnnotation(
           }).count == 1,
           let wager = c.displayedWager ?? roundedOriginalWager(c, ocr:ocr),
           wager.confidence >= 0.8,
-          (c.overlay == "CALL" ||
+          (["CALL","RAISE"].contains(c.overlay) ||
            wager.priorDisplayedWagerBB == nil)
     else { return "" }
 
@@ -1542,10 +1606,9 @@ func roundedWagerAnnotation(
     }
 
     func overlay(_ line:LocalOCRLine)->Bool {
-        near(line,c.x,c.y) &&
-        line.text.trimmingCharacters(
-            in:.whitespaces
-        ).uppercased() == c.overlay
+        let raw=line.text.trimmingCharacters(in:.whitespaces).uppercased()
+        let canonical=raw=="RAISER" ? "RAISE":raw
+        return near(line,c.x,c.y) && canonical==c.overlay
     }
 
     // An unreadable immediate Total may be corroborated only inside the
@@ -1668,6 +1731,28 @@ func roundedWagerAnnotation(
           difference(debit,increase) <= tolerance
     else { return "" }
 
+
+    if c.overlay == "RAISE", let priorText=wager.priorDisplayedWagerBB {
+        let priorLines=old.capture.lines.filter {
+            $0.confidence>=0.8 && near($0,wager.x,wager.y,0.03,0.03) &&
+            readNumber($0.text,total:false) != nil
+        }
+        guard sameActionStreet,priorLines.count==1,
+              let prior=parse(priorText),prior>0,
+              readNumber(priorLines[0].text,total:false)==prior,
+              old.capture.lines.filter(totalLabel).count==1,
+              now.capture.lines.filter(totalLabel).count==1,
+              roundedCallDebitMatches(matched:shown,prior:prior,debit:debit),
+              roundedCallDebitMatches(matched:shown,prior:prior,debit:increase)
+        else{return ""}
+        return " [OCR-RECONCILED RAISE: displayed street wager \(shown) BB; " +
+            "prior displayed wager \(prior) BB on original frame \(f-1); " +
+            "stack debit \(debit) BB; running Total +\(increase) BB; " +
+            "rounding tolerance 0.01 BB; " +
+            "exact contribution and raise-to unverified; " +
+            "original frames \(f-1)-\(f+1)]"
+    }
+
     if c.overlay == "CALL" {
         let originalPriorLines = old.capture.lines.filter {
             $0.confidence >= 0.8 &&
@@ -1747,6 +1832,198 @@ func roundedWagerAnnotation(
         "rounding tolerance 0.01 BB; " +
         "exact contribution and raise-to unverified; " +
         "original frames \(f-1)-\(f+1)]"
+}
+
+
+// Contribution-only evidence for a completed CALL whose chips are being
+// collected. This never creates an action or supplies a matched/raise-to total.
+// A readable actor wager is left to the existing wager equation, including
+// when that equation rejects a contradiction.
+func collectedCallContributionAnnotation(
+    _ event:Event, candidates:[LocalActionCandidate], ocr:[LocalOCRFrame],
+    board:[LocalBoardObservation], frames:[Frame], committed:[Event],
+    root:URL, through cursor:Int
+)->String {
+    let f=event.frame
+    guard event.kind=="action",f>=3,f+1<=cursor,
+          f+1<=ocr.count,f+1<=board.count,f+1<=frames.count,
+          committed.contains(where:{
+              $0.hand==event.hand && $0.frame==f &&
+              $0.kind==event.kind && $0.text==event.text
+          }) else{return ""}
+
+    let matching=candidates.filter{
+        $0.hand==event.hand && $0.frame==f && $0.overlay=="CALL" &&
+        $0.beforeFrame==f-1 && !$0.sameFrameOrderUnknown &&
+        $0.labelConfidence>=0.8 && localSemanticText($0)==event.text
+    }
+    guard matching.count==1,let c=matching.first,c.displayedWager==nil,
+          candidates.filter({$0.hand==c.hand && $0.frame==f}).count==1,
+          !candidates.contains(where:{
+              $0.hand==c.hand && $0.frame==f+1 &&
+              ["BET","RAISE","CALL","ALL-IN"].contains($0.overlay)
+          }) else{return ""}
+
+    let locale=Locale(identifier:"en_US_POSIX")
+    let tolerance=Decimal(string:"0.01",locale:locale)!
+    func parse(_ text:String)->Decimal? {Decimal(string:text,locale:locale)}
+    func difference(_ a:Decimal,_ b:Decimal)->Decimal {a>=b ? a-b:b-a}
+    func number(_ text:String,_ prefix:String="")->Decimal? {
+        let pattern=prefix.isEmpty
+            ? #"^([0-9]+(?:\.[0-9]+)?)\s*BB$"#
+            : "^"+prefix+#"\s*:?\s*([0-9]+(?:\.[0-9]+)?)\s*BB\b"#
+        let value=text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let regex=try? NSRegularExpression(pattern:pattern,options:[.caseInsensitive]),
+              let match=regex.firstMatch(in:value,range:NSRange(value.startIndex...,in:value)),
+              let range=Range(match.range(at:1),in:value) else{return nil}
+        return parse(String(value[range]))
+    }
+    func near(_ l:LocalOCRLine,_ x:Double,_ y:Double,
+              _ dx:Double=0.03,_ dy:Double=0.03)->Bool {
+        abs(l.x-x)<=dx && abs(l.y-y)<=dy
+    }
+    func unique(_ lines:[LocalOCRLine],_ predicate:(LocalOCRLine)->Bool)->LocalOCRLine? {
+        let found=lines.filter(predicate)
+        return found.count==1 && found[0].confidence>=0.8 ? found[0]:nil
+    }
+    func stack(_ capture:LocalOCRCapture,_ x:Double,_ y:Double)->Decimal? {
+        guard let line=unique(capture.lines,{
+            near($0,x,y-0.042,0.025,0.023) && number($0.text) != nil
+        }) else{return nil}
+        return number(line.text)
+    }
+    func label(_ capture:LocalOCRCapture,_ prefix:String)->LocalOCRLine? {
+        unique(capture.lines,{
+            $0.text.trimmingCharacters(in:.whitespacesAndNewlines).range(
+                of:"^"+prefix+#"\b"#,options:[.regularExpression,.caseInsensitive]
+            ) != nil
+        })
+    }
+    func call(_ line:LocalOCRLine)->Bool {
+        near(line,c.x,c.y) &&
+        line.text.trimmingCharacters(in:.whitespaces).uppercased()=="CALL"
+    }
+
+    let old=ocr[f-2],now=ocr[f-1],next=ocr[f]
+    guard c.beforeFingerprint==old.sourceFingerprint,
+          c.currentFingerprint==now.sourceFingerprint,
+          Set([old.sourceFingerprint,now.sourceFingerprint,next.sourceFingerprint]).count==3,
+          [f-1,f,f+1].allSatisfy({n in
+              let i=n-1,fp=ocr[i].sourceFingerprint
+              guard ocr[i].frame==n,ocr[i].capture.error==nil,
+                    currentLocalHand(ocr[i].capture)==c.hand,
+                    board[i].frame==n,board[i].hand==c.hand,
+                    board[i].sourceFingerprint==fp,
+                    frames[i].id==n,frames[i].file.hasPrefix("frames/"),
+                    !frames[i].file.contains(".."),
+                    let bytes=try? Data(contentsOf:root.appendingPathComponent(frames[i].file))
+              else{return false}
+              return frameFingerprint(bytes)==fp
+          }),
+          unique(old.capture.lines,{$0.text==c.player && near($0,c.x,c.y,0.04,0.04)}) != nil,
+          !old.capture.lines.contains(where:call),
+          unique(now.capture.lines,call) != nil,
+          unique(next.capture.lines,call) != nil,
+          let before=parse(c.beforeStackBB),let afterText=c.afterStackBB,
+          let after=parse(afterText),before>after,after>=0,
+          stack(old.capture,c.x,c.y)==before,
+          stack(now.capture,c.x,c.y)==after,
+          stack(next.capture,c.x,c.y)==after,
+          let oldTotalLine=label(old.capture,"Total"),
+          let totalLine=label(now.capture,"Total"),
+          let nextTotalLine=label(next.capture,"Total"),
+          let oldPotLine=label(old.capture,"Pot"),
+          let potLine=label(now.capture,"Pot"),
+          let nextPotLine=label(next.capture,"Pot"),
+          let oldTotal=number(oldTotalLine.text,"Total"),
+          let total=number(totalLine.text,"Total"),
+          let nextTotal=number(nextTotalLine.text,"Total"),
+          let oldPot=number(oldPotLine.text,"Pot"),
+          let pot=number(potLine.text,"Pot"),
+          let nextPot=number(nextPotLine.text,"Pot")
+    else{return ""}
+
+    let debit=before-after,increase=total-oldTotal
+    guard increase>0,difference(debit,increase)<=tolerance,
+          total==nextTotal,pot==nextPot,
+          oldPot>=0,oldTotal>oldPot,pot>oldPot,
+          difference(pot,total)<=tolerance
+    else{return ""}
+
+    // Collection can occlude the board for one image, or finish while the
+    // next street is dealt. It cannot authorize a backwards street change.
+    let priorBoard=board[f-2].visibleBoardCount
+    let currentBoard=board[f-1].visibleBoardCount
+    let nextBoard=board[f].visibleBoardCount
+    let successor=priorBoard==0 ? 3:(priorBoard==3 ? 4:(priorBoard==4 ? 5:5))
+    guard [0,3,4,5].contains(priorBoard),
+          nextBoard==priorBoard || nextBoard==successor,
+          currentBoard==priorBoard || currentBoard==nextBoard ||
+              (currentBoard==0 && priorBoard>0 && nextBoard==priorBoard)
+    else{return ""}
+
+    let overlays=Set(["FOLD","FOLDR","CALL","RAISE","RAISER","BET",
+                      "CHECK","ALL-IN","ANTE","ANTER"])
+    func observedSeatAnchor(_ line:LocalOCRLine)->Bool {
+        let name=line.text.trimmingCharacters(in:.whitespaces)
+        // A text action button is not a physical seat. An overlay-only
+        // nameplate needs an earlier named action candidate at that anchor.
+        let knownOverlaySeat=overlays.contains(name.uppercased()) &&
+            candidates.contains{
+                $0.hand==c.hand && $0.frame<f && $0.labelConfidence>=0.8 &&
+                near(line,$0.x,$0.y,0.04,0.04)
+            }
+        return line.confidence>=0.8 &&
+            (plausibleACRPlayerName(name) || knownOverlaySeat)
+    }
+    func observedSeatStack(_ line:LocalOCRLine)->Bool {
+        now.capture.lines.contains{anchor in
+            observedSeatAnchor(anchor) &&
+            near(line,anchor.x,anchor.y-0.042,0.025,0.023)
+        }
+    }
+
+    // An amount on the path toward the observed pot is a possible actor
+    // wager. Do not bypass even a contradictory readable amount. Outward
+    // statistics and another seat's stack are not an actor wager.
+    let actorPotDistance=hypot(c.x-potLine.x,c.y-potLine.y)
+    guard !now.capture.lines.contains(where:{line in
+        guard number(line.text) != nil,!observedSeatStack(line) else{return false}
+        let distance=hypot(line.x-c.x,line.y-c.y)
+        return distance>=0.075 && distance<=0.35 &&
+            hypot(line.x-potLine.x,line.y-potLine.y)<actorPotDistance
+    }) else{return ""}
+
+    // Confirm that the other observable seat stacks did not change. This
+    // checks the whole frame, independently of whose turn was expected.
+    for line in old.capture.lines where line.confidence>=0.8 {
+        guard observedSeatAnchor(line),
+              !near(line,c.x,c.y,0.04,0.04),
+              let priorStack=stack(old.capture,line.x,line.y)
+        else{continue}
+        guard stack(now.capture,line.x,line.y)==priorStack,
+              stack(next.capture,line.x,line.y)==priorStack else{return ""}
+    }
+
+    return " [OCR-RECONCILED CONTRIBUTION: stack debit \(debit) BB; " +
+        "running Total +\(increase) BB; original chip collection and " +
+        "next-frame stack/Total confirmed; rounding tolerance 0.01 BB; " +
+        "matched wager and raise-to unverified; " +
+        "original frames \(f-1)-\(f+1)]"
+}
+
+func roundedWagerAnnotation(
+    _ event:Event, candidates:[LocalActionCandidate], ocr:[LocalOCRFrame],
+    board:[LocalBoardObservation], frames:[Frame], committed:[Event],
+    root:URL, through cursor:Int
+)->String {
+    let displayed=displayedRoundedWagerAnnotation(
+        event,candidates:candidates,ocr:ocr,board:board,frames:frames,
+        committed:committed,root:root,through:cursor)
+    if !displayed.isEmpty{return displayed}
+    return collectedCallContributionAnnotation(
+        event,candidates:candidates,ocr:ocr,board:board,frames:frames,
+        committed:committed,root:root,through:cursor)
 }
 
 func verifiedActionContributionSuffix(
@@ -2283,10 +2560,12 @@ func verifiedFiveFrameAllIns(
               before>0,after==0,
               let wager=c.displayedWager,
               wager.confidence>=0.8,
-              wager.priorDisplayedWagerBB==nil,
+              let prior=Decimal(
+                  string:wager.priorDisplayedWagerBB ?? "0",locale:locale),
+              prior>=0,
               let displayed=Decimal(
                   string:wager.amountBB,locale:locale),
-              displayed==before,
+              roundedCallDebitMatches(matched:displayed,prior:prior,debit:before),
               c.observedStackDeltaBB == ("-" + String(describing: before))
         else{continue}
 
@@ -2436,6 +2715,53 @@ func verifiedFiveFrameAllIns(
               }.count==1
         else{continue}
 
+
+        // A displayed all-in total can include chips already committed on
+        // this street. The prior amount must be on both original before
+        // images; all five Totals must independently corroborate the debit.
+        // The existing no-prior, exact-display proof remains unchanged.
+        var contributionEvidence=""
+        if prior>0 || displayed != before {
+            func numeric(_ text:String,_ total:Bool=false)->Decimal? {
+                let pattern=total
+                    ? #"^Total\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*BB\b"#
+                    : #"^([0-9]+(?:\.[0-9]+)?)\s*BB$"#
+                let value=text.trimmingCharacters(in:.whitespacesAndNewlines)
+                guard let regex=try? NSRegularExpression(pattern:pattern,options:[.caseInsensitive]),
+                      let match=regex.firstMatch(in:value,range:NSRange(value.startIndex...,in:value)),
+                      let range=Range(match.range(at:1),in:value)
+                else{return nil}
+                return Decimal(string:String(value[range]),locale:locale)
+            }
+            func total(_ n:Int)->Decimal? {
+                let labels=ocr[n-1].capture.lines.filter{
+                    $0.text.trimmingCharacters(in:.whitespacesAndNewlines).range(
+                        of:#"^Total\s*:"#,options:[.regularExpression,.caseInsensitive]) != nil
+                }
+                guard labels.count==1,labels[0].confidence>=0.8 else{return nil}
+                return numeric(labels[0].text,true)
+            }
+            guard observed.allSatisfy({boards[$0-1].visibleBoardCount==boards[f-1].visibleBoardCount}),
+                  [f-2,f-1].allSatisfy({n in
+                      let amounts=ocr[n-1].capture.lines.filter{
+                          near($0,wager.x,wager.y) && numeric($0.text) != nil
+                      }
+                      if prior==0{return amounts.isEmpty}
+                      return amounts.count==1 && amounts[0].confidence>=0.8 &&
+                          numeric(amounts[0].text)==prior
+                  }),
+                  let oldTotal=total(f-1),total(f-2)==oldTotal,
+                  let newTotal=total(f),total(f+1)==newTotal,total(f+2)==newTotal,
+                  newTotal>oldTotal,
+                  roundedCallDebitMatches(matched:newTotal-oldTotal,prior:0,debit:before)
+            else{continue}
+            contributionEvidence =
+                "prior_street_wager=\(prior) BB; " +
+                "new_stack_debit=\(before) BB; " +
+                "running_Total_increase=\(newTotal-oldTotal) BB; " +
+                "normal_rounding_tolerance=0.01 BB; "
+        }
+
         let evidence =
             "ALL_IN_PHYSICAL_CERTIFIED; FIVE_ORIGINAL_FRAMES; " +
             "street_UNVERIFIED; " +
@@ -2443,6 +2769,7 @@ func verifiedFiveFrameAllIns(
             "confirmation_frame=\(f+2); " +
             "observed_stack=\(c.beforeStackBB)->0 BB; " +
             "displayed_wager=\(wager.amountBB) BB; " +
+            contributionEvidence +
             "named_cards_earlier=\(member.confirmedFrame); " +
             "blind_original_images=" +
             "\(blind.firstFrame),\(blind.confirmedFrame); " +
@@ -2451,6 +2778,8 @@ func verifiedFiveFrameAllIns(
                 ocr[$0-1].sourceFingerprint
             }.joined(separator:",")
 
+        let contributionText=contributionEvidence.isEmpty ? "" :
+            "new stack debit \(before) BB; prior street wager \(prior) BB; "
         result.append(Event(
             frame:f+2,
             hand:hand,
@@ -2458,6 +2787,7 @@ func verifiedFiveFrameAllIns(
             basis:"inferred",
             text:"\(c.player) goes all-in " +
                  "(displayed wager \(wager.amountBB) BB; " +
+                 contributionText +
                  "exact contribution unverified).",
             evidence:evidence
         ))
@@ -2687,6 +3017,10 @@ actor Recorder {
     var checkedVisualButtonHands = Set<String>()
     var blindEvidenceExaminedThrough = 1
     var physicalRosters = [String:PhysicalDealtInRoster]()
+    // A later card-present subset is not a dealt-in action roster.
+    var frozenActionRosters = [String:PhysicalDealtInRoster]()
+    var frozenActionBlindPositions = [String:BlindButtonEvidence]()
+    var frozenActionBlindSearchThrough = [String:Int]()
     var namedCardEvidence = [String:NamedCardPresence]()
     var immediateFolds = [ImmediatePhysicalFold]()
     var physicalExaminedThrough = 0
@@ -2733,10 +3067,13 @@ actor Recorder {
 
             if let proof = confirmedBlindButton(localOCR[i-1],localOCR[i]) {
                 if let old = blindPositions[proof.hand] {
-                    if proof.clockwiseRing.count > old.clockwiseRing.count {
+                    // A seated newcomer cannot alter a fully verified ring.
+                    // Before that proof exists this remains only a candidate.
+                    if frozenActionBlindPositions[proof.hand] == nil &&
+                       proof.clockwiseRing.count > old.clockwiseRing.count {
                         blindPositions[proof.hand] = proof
                     }
-                } else {
+                } else if frozenActionBlindPositions[proof.hand] == nil {
                     blindPositions[proof.hand] = proof
                 }
             }
@@ -2805,6 +3142,17 @@ actor Recorder {
                     }
                 } else {
                     physicalRosters[candidate.hand] = candidate
+                }
+                // The complete ring must precede every observed action.
+                // A post-fold survivor subset cannot freeze hand membership.
+                if frozenActionRosters[candidate.hand] == nil &&
+                   !localActions.contains(where: {
+                       $0.hand == candidate.hand && $0.frame <= candidate.rosterFrame
+                   }) && !localCandidates.contains(where: {
+                       $0.hand == candidate.hand && $0.frame <= candidate.rosterFrame &&
+                       ["FOLD","CHECK","CALL","BET","RAISE","ALL-IN"].contains($0.label)
+                   }) {
+                    frozenActionRosters[candidate.hand] = candidate
                 }
             }
 
@@ -2894,6 +3242,32 @@ actor Recorder {
             }
 
             physicalExaminedThrough = n
+        }
+        // Select the earliest full OCR ring matching the already frozen
+        // physical membership, before the first action. Scanning the same
+        // causal prefix also makes restore agree with incremental capture.
+        for roster in frozenActionRosters.values
+            where frozenActionBlindPositions[roster.hand] == nil {
+            let actionFrames = localActions.filter {$0.hand == roster.hand}.map(\.frame)
+            let overlayFrames = localCandidates.filter {
+                $0.hand == roster.hand &&
+                ["FOLD","CHECK","CALL","BET","RAISE","ALL-IN"].contains($0.label)
+            }.map(\.frame)
+            let limit = min(localOCR.count,
+                (actionFrames + overlayFrames).min().map {$0-1} ?? localOCR.count)
+            let start = max(1,frozenActionBlindSearchThrough[roster.hand] ?? 1)
+            guard start < limit else { continue }
+            for i in start..<limit {
+                guard let position = confirmedBlindButton(localOCR[i-1],localOCR[i]),
+                      position.hand == roster.hand,
+                      position.clockwiseRing == roster.clockwiseRing,
+                      position.smallBlind == roster.smallBlind,
+                      position.bigBlind == roster.bigBlind else { continue }
+                frozenActionBlindPositions[roster.hand] = position
+                blindPositions[roster.hand] = position
+                break
+            }
+            frozenActionBlindSearchThrough[roster.hand] = limit
         }
     }
 
@@ -3003,7 +3377,7 @@ actor Recorder {
             if localOCR.count >= 2 {
                 localActions += localActionTransitions(
                     localOCR[localOCR.count-2],
-                    localOCR[localOCR.count-1], item)
+                    localOCR[localOCR.count-1], item, history: localOCR)
             }
             localOCR.append(item)
         }
@@ -3367,7 +3741,7 @@ actor Recorder {
 
                 lines.append(
                     "\(timing) [\(e.kind)/\(e.basis)] " +
-                    "\(e.text)\(exactNote)\(roundedNote)"
+                    "\(e.text)\(exactNote)\(roundedNote)\(physicalPreflopFoldOrderNote(e))"
                 )
                 lines.append("  evidence: \(e.evidence)")
             }
@@ -3447,11 +3821,17 @@ actor Recorder {
                 lines.append("  BUTTON INFERRED FROM BLINDS (candidate, not independently certified): \(position.dealer); SB \(position.smallBlind); BB \(position.bigBlind); evidence frames \(position.firstFrame),\(position.confirmedFrame)")
             }
 
-            if let roster = physicalRosters[hand] {
+            if let roster = frozenActionRosters[hand] {
                 lines.append(
                     "  DEALT-IN ROSTER: " +
                     roster.clockwiseRing.joined(separator:", ") +
-                    "; evidence frames \(roster.priorFrame),\(roster.rosterFrame); current hand only"
+                    "; evidence frames \(roster.priorFrame),\(roster.rosterFrame); frozen before observed actions"
+                )
+            } else if let subset = physicalRosters[hand] {
+                lines.append(
+                    "  PHYSICAL CARD-PRESENT SUBSET: " +
+                    subset.clockwiseRing.joined(separator:", ") +
+                    "; complete dealt-in membership UNKNOWN"
                 )
             }
 
@@ -3498,7 +3878,10 @@ actor Recorder {
                             ) ||
                             e.evidence.contains(
                                 "STAGGERED_PREFLOP_FOLD_CERTIFIED"
-                            )
+                            ) ||
+                            (e.evidence.contains(
+                                "PHYSICAL_PREFLOP_FOLD_CERTIFIED"
+                            ) && !e.evidence.contains("within_frame_order=UNKNOWN"))
                         ) &&
                         e.evidence.contains(
                             "=\(candidate.frame);"
@@ -3618,11 +4001,11 @@ actor Recorder {
                         lines.append(
                             "  frame \(physical) " +
                             "(confirmed frame \(event.frame)): " +
-                            "\(event.text)\(note)"
+                            "\(event.text)\(note)\(physicalPreflopFoldOrderNote(event))"
                         )
                     } else {
                         lines.append(
-                            "  frame \(event.frame): \(event.text)\(note)"
+                            "  frame \(event.frame): \(event.text)\(note)\(physicalPreflopFoldOrderNote(event))"
                         )
                     }
                 }
@@ -3808,6 +4191,19 @@ actor Recorder {
             ),options:.atomic
         )
 
+        try encoded(frozenActionRosters.values.filter {
+            $0.rosterFrame <= cursor
+        }.sorted {$0.rosterFrame < $1.rosterFrame}).write(
+            to:directory.appendingPathComponent("observed_causal_dealt_in_rosters.json"),
+            options:.atomic
+        )
+        try encoded(frozenActionBlindPositions.values.filter {
+            $0.confirmedFrame <= cursor
+        }.sorted {$0.confirmedFrame < $1.confirmedFrame}).write(
+            to:directory.appendingPathComponent("observed_causal_blind_rings.json"),
+            options:.atomic
+        )
+
         try encoded(immediateFolds).write(
             to:directory.appendingPathComponent(
                 "observed_immediate_physical_folds.json"
@@ -3977,6 +4373,13 @@ actor Recorder {
             committed:events
         ).filter { $0.frame >= first && $0.frame <= last }
 
+        let physicalPreflopFolds = corroboratedPhysicalPreflopFolds(
+            actions:localActions,overlays:localCandidates,ocr:localOCR,
+            board:localBoard,cards:localCardBacks,rosters:frozenActionRosters,
+            blinds:handPhysicalBlinds,committed:events,frames:frames,
+            root:directory,firstConfirmation:first,lastConfirmation:last
+        )
+
         let acceptedActions = observed.map { c in
             Event(
                 frame: c.frame,
@@ -4031,8 +4434,13 @@ actor Recorder {
                 )
             }
 
-        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + fiveFrameAllIns + staggeredFolds).sorted { a,b in
+        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds).sorted { a,b in
             if a.frame != b.frame { return a.frame < b.frame }
+            if a.kind == "action" && b.kind == "action" &&
+                a.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") &&
+                b.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") {
+                return a.evidence < b.evidence
+            }
             if a.kind == "action" && b.kind == "action" &&
                 a.evidence.contains("RAPID_ORDER_CERTIFIED") &&
                 b.evidence.contains("RAPID_ORDER_CERTIFIED") {
@@ -4121,7 +4529,7 @@ actor Recorder {
             if localOCR.count >= 2 {
                 localActions += localActionTransitions(
                     localOCR[localOCR.count-2],
-                    localOCR[localOCR.count-1], item)
+                    localOCR[localOCR.count-1], item, history: localOCR)
             }
             localOCR.append(item)
 
@@ -4245,6 +4653,13 @@ actor Recorder {
                 committed:events
             ).contains { $0.frame == id }
 
+            let freshPhysicalPreflopFold = corroboratedPhysicalPreflopFolds(
+                actions:localActions,overlays:localCandidates,ocr:localOCR,
+                board:localBoard,cards:localCardBacks,rosters:frozenActionRosters,
+                blinds:handPhysicalBlinds,committed:events,frames:frames,
+                root:directory,firstConfirmation:id,lastConfirmation:id
+            ).contains { $0.frame == id }
+
             let freshEpisode = !unorderedActionEpisodes(localActions.filter { $0.frame == id }).isEmpty
             let recentRapidPair = localActions.contains { c in
                 c.frame == id-1 &&
@@ -4269,7 +4684,7 @@ actor Recorder {
                 !winnerPrecludesNewStreet(
                     $0,candidates:localCandidates,ocr:localOCR)
             }
-            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered {
+            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold {
                 try commitLocalOCRThrough(id)
             } else {
                 try publish()
@@ -8310,7 +8725,9 @@ func immediatePhysicalFoldAt(
                 previous.sourceFingerprint,
                 current.sourceFingerprint
             ],
-            currentStatus:"FOLD_DETECTED_AT_FIRST_CARD_LOSS",
+            currentStatus:currentBoard.visibleBoardCount == 5 && !seatFoldLabel
+                ? "RIVER_CARD_LOSS_UNRESOLVED"
+                : "FOLD_DETECTED_AT_FIRST_CARD_LOSS",
             reappearedFrame:nil
         ))
     }
@@ -10036,6 +10453,310 @@ func testFullScreenFaceUpFusion(
 #endif
 
 
+// Execution evidence is collected across the whole table before legal order.
+// This bounded path handles preflop episodes containing a physical timeout
+// fold. It does not turn a missing card pair, a preselection, or a showdown
+// reveal into an action. The existing Recorder remains the only writer.
+struct ConfirmedPreflopPhysicalFold {
+    let player: String
+    let actionFrame: Int
+    let timeout: Bool
+}
+
+func corroboratedPhysicalPreflopFolds(
+    actions: [LocalActionCandidate],
+    overlays: [LocalOverlayCandidate],
+    ocr: [LocalOCRFrame],
+    board: [LocalBoardObservation],
+    cards: [FrameCardPairs],
+    rosters: [String:PhysicalDealtInRoster],
+    blinds: [String:HandPhysicalBlinds],
+    committed: [Event],
+    frames: [Frame],
+    root: URL,
+    firstConfirmation: Int,
+    lastConfirmation: Int
+) -> [Event] {
+    guard ocr.count == board.count,
+          board.count == cards.count,
+          cards.count == frames.count,
+          firstConfirmation <= lastConfirmation,
+          lastConfirmation <= ocr.count,
+          lastConfirmation >= 5 else { return [] }
+
+    var checkedImages = Set<Int>()
+    func original(_ n: Int) -> Bool {
+        guard n >= 1, n <= frames.count else { return false }
+        if checkedImages.contains(n) { return true }
+        let frame = frames[n-1]
+        guard frame.id == n,
+              frame.file == String(format:"frames/%06d.jpg",n),
+              let bytes = try? Data(contentsOf:
+                  root.appendingPathComponent(frame.file)),
+              frameFingerprint(bytes) == ocr[n-1].sourceFingerprint
+        else { return false }
+        checkedImages.insert(n)
+        return true
+    }
+    func ownedPreflop(_ n: Int, _ hand: String) -> Bool {
+        guard n >= 1, n <= ocr.count else { return false }
+        let i = n-1
+        return ocr[i].frame == n && ocr[i].capture.error == nil &&
+            currentLocalHand(ocr[i].capture) == hand &&
+            board[i].frame == n && board[i].hand == hand &&
+            board[i].visibleBoardCount == 0 &&
+            cards[i].frame == n && cards[i].hand == hand &&
+            board[i].sourceFingerprint == ocr[i].sourceFingerprint &&
+            cards[i].sourceFingerprint == ocr[i].sourceFingerprint
+    }
+    func normalized(_ text: String) -> String {
+        text.uppercased().replacingOccurrences(of:" ",with:"")
+            .replacingOccurrences(of:"-",with:"")
+    }
+    func label(_ n: Int, _ name: LocalOCRLine, _ value: String) -> Bool {
+        ocr[n-1].capture.lines.filter {
+            $0.confidence >= 0.8 &&
+            abs($0.x-name.x) < 0.030 && abs($0.y-name.y) < 0.022 &&
+            normalized($0.text) == value
+        }.count == 1
+    }
+    func pairs(_ n: Int, _ name: LocalOCRLine) -> Int {
+        let all = cards[n-1].pairs + (cards[n-1].faceUpPairs ?? [])
+        return all.filter { physicalCardPairAt($0,name:name) }.count
+    }
+    func stack(_ n: Int, _ name: LocalOCRLine) -> Decimal? {
+        let matches = ocr[n-1].capture.lines.filter {
+            $0.confidence >= 0.8 && abs($0.x-name.x) < 0.028 &&
+            name.y-$0.y > 0.025 && name.y-$0.y < 0.058 &&
+            $0.text.range(of:#"^[0-9]{1,4}(\.[0-9]{1,3})?\s+BB$"#,
+                          options:[.regularExpression,.caseInsensitive]) != nil
+        }
+        guard matches.count == 1,
+              let number = matches[0].text.split(whereSeparator:{$0.isWhitespace}).first
+        else { return nil }
+        return Decimal(string:String(number),locale:Locale(identifier:"en_US_POSIX"))
+    }
+
+    var result = [Event]()
+    for confirmed in max(5,firstConfirmation)...lastConfirmation {
+        let f = confirmed-1
+        guard let hand = currentLocalHand(ocr[f-1].capture) else { continue }
+        let ids = Array((f-3)...confirmed)
+        guard ids.allSatisfy({ ownedPreflop($0,hand) }),
+              !overlays.contains(where:{
+                  $0.hand == hand && $0.frame >= f-3 &&
+                  $0.frame <= confirmed && $0.label == "WINNER"
+              }) else { continue }
+
+        // Stable named cards establish an actor independently of positions.
+        // This is also usable when a recording starts after the deal.
+        let named = namedCardPresence(
+            previous:ocr[f-4],current:ocr[f-3],
+            previousBoard:board[f-4],currentBoard:board[f-3],
+            previousCards:cards[f-4],currentCards:cards[f-3]
+        )
+        var group = [ConfirmedPreflopPhysicalFold]()
+        for member in named {
+            let player = member.player
+            if let roster = rosters[hand], roster.rosterFrame < f-2,
+               !roster.clockwiseRing.contains(player) { continue }
+            let labels = ocr[f-3].capture.lines.filter {
+                $0.text == player && $0.confidence >= 0.8
+            }
+            guard labels.count == 1 else { continue }
+            let name = labels[0]
+            guard pairs(f-2,name) == 1, pairs(f-1,name) == 1,
+                  pairs(f,name) == 0, pairs(confirmed,name) == 0,
+                  ids.allSatisfy({ !noShowAtSeat(ocr[$0-1].capture,name) })
+            else { continue }
+
+            let stacks = ids.compactMap { stack($0,name) }
+            guard stacks.count == ids.count,
+                  let smallest = stacks.min(), let largest = stacks.max(),
+                  smallest > 0, largest-smallest <= Decimal(string:"0.01")!,
+                  !((f-1)...confirmed).contains(where:{ n in
+                      ["CALL","BET","RAISE","ALLIN"].contains {
+                          label(n,name,$0)
+                      }
+                  }) else { continue }
+
+            let foldFrames = [f-1,f].filter { n in
+                label(n,name,"FOLD") && overlays.contains { item in
+                    item.hand == hand && item.frame == n &&
+                    item.label == "FOLD" && item.confidence >= 0.8 &&
+                    (item.previous_name_same_position == player ||
+                     item.retained_seat_name == player) &&
+                    item.previous_frame == n-1 &&
+                    item.previous_fingerprint == ocr[n-2].sourceFingerprint &&
+                    item.current_fingerprint == ocr[n-1].sourceFingerprint
+                }
+            }
+            let sittingFrames = [f-1,f].filter { label($0,name,"SITTINGOUT") }
+            let timeout = !sittingFrames.isEmpty &&
+                label(f,name,"SITTINGOUT") && label(confirmed,name,"SITTINGOUT") &&
+                !label(f-3,name,"SITTINGOUT") && !label(f-2,name,"SITTINGOUT")
+            guard !foldFrames.isEmpty || timeout,
+                  !label(f-3,name,"FOLD"), !label(f-2,name,"FOLD"),
+                  !(foldFrames.isEmpty &&
+                    heroCanStillAct(ocr[confirmed-1].capture,seat:name))
+            else { continue }
+            group.append(ConfirmedPreflopPhysicalFold(
+                player:player,
+                actionFrame:foldFrames.min() ?? sittingFrames.min()!,
+                timeout:foldFrames.isEmpty && timeout
+            ))
+        }
+
+        // Existing explicit-overlay handlers continue owning ordinary folds.
+        // A timeout is the execution anchor for this bounded N-fold path.
+        guard group.contains(where:{$0.timeout}),
+              Set(group.map(\.player)).count == group.count,
+              ids.allSatisfy(original) else { continue }
+        let members = Set(group.map(\.player))
+        let episodeStart = group.map(\.actionFrame).min()!
+
+        func legalOrder() -> [String]? {
+            guard let roster = rosters[hand], let blind = blinds[hand],
+                  roster.priorFrame >= 1,
+                  roster.rosterFrame == roster.priorFrame+1,
+                  roster.rosterFrame < episodeStart,
+                  blind.firstFrame >= 1,
+                  blind.confirmedFrame == blind.firstFrame+1,
+                  blind.confirmedFrame < episodeStart,
+                  blind.smallBlind.name == roster.smallBlind,
+                  blind.bigBlind.name == roster.bigBlind,
+                  roster.clockwiseRing.count >= 3,
+                  Set(roster.clockwiseRing).count == roster.clockwiseRing.count,
+                  members.isSubset(of:Set(roster.clockwiseRing)),
+                  [roster.priorFrame,roster.rosterFrame,
+                   blind.firstFrame,blind.confirmedFrame].allSatisfy({
+                      ownedPreflop($0,hand) && original($0)
+                  }),
+                  let rebuilt = physicalRosterCandidate(
+                      previous:ocr[roster.priorFrame-1],
+                      current:ocr[roster.rosterFrame-1],
+                      previousBoard:board[roster.priorFrame-1],
+                      currentBoard:board[roster.rosterFrame-1],
+                      previousCards:cards[roster.priorFrame-1],
+                      currentCards:cards[roster.rosterFrame-1]),
+                  rebuilt == roster,
+                  confirmedPhysicalBlinds(
+                      ocr[blind.firstFrame-1],ocr[blind.confirmedFrame-1]) == blind,
+                  let bb = roster.clockwiseRing.firstIndex(of:roster.bigBlind)
+            else { return nil }
+
+            let ring = roster.clockwiseRing
+            let history = committed.filter {
+                $0.hand == hand && $0.kind == "action" &&
+                evidenceBackedDisplayFrame($0) > roster.rosterFrame &&
+                evidenceBackedDisplayFrame($0) < episodeStart
+            }.sorted { evidenceBackedDisplayFrame($0) < evidenceBackedDisplayFrame($1) }
+            guard Set(history.map(evidenceBackedDisplayFrame)).count == history.count,
+                  !history.contains(where:{$0.evidence.contains("within_frame_order=UNKNOWN")}),
+                  actions.filter({
+                      $0.hand == hand && $0.frame > roster.rosterFrame &&
+                      $0.frame < episodeStart
+                  }).allSatisfy({ candidate in
+                      history.contains {
+                          evidenceBackedDisplayFrame($0) == candidate.frame &&
+                          $0.text == localSemanticText(candidate)
+                      }
+                  }),
+                  actions.filter({
+                      $0.hand == hand && $0.frame >= episodeStart &&
+                      $0.frame <= confirmed
+                  }).allSatisfy({$0.overlay == "FOLD" && members.contains($0.player)})
+            else { return nil }
+
+            var folded = Set<String>()
+            var expected = ring[(bb+1)%ring.count]
+            func next(_ player: String) -> String? {
+                guard let index = ring.firstIndex(of:player) else { return nil }
+                for offset in 1...ring.count {
+                    let other = ring[(index+offset)%ring.count]
+                    if !folded.contains(other) { return other }
+                }
+                return nil
+            }
+            for event in history {
+                let players = ring.filter { event.text.hasPrefix($0+" ") }
+                guard players.count == 1, players[0] == expected,
+                      !folded.contains(expected),
+                      event.basis == "observed" ||
+                        event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED")
+                else { return nil }
+                if event.text == "\(expected) folds." { folded.insert(expected) }
+                guard let following = next(expected) else { return nil }
+                expected = following
+            }
+
+            var ordered = [String]()
+            for _ in group {
+                guard members.contains(expected), !folded.contains(expected)
+                else { return nil }
+                ordered.append(expected)
+                folded.insert(expected)
+                guard let following = next(expected) else { return nil }
+                expected = following
+            }
+            // An unlabelled loss at another surviving seat cannot be filled
+            // by next-actor prediction. It leaves episode order unresolved.
+            for player in ring where !folded.contains(player) {
+                let names = ocr[roster.rosterFrame-1].capture.lines.filter {
+                    $0.text == player && $0.confidence >= 0.8
+                }
+                guard names.count == 1, pairs(f-2,names[0]) == 1,
+                      pairs(confirmed,names[0]) == 1 else { return nil }
+            }
+            return ordered
+        }
+
+        let order = legalOrder()
+        let arranged = order ?? group.map(\.player).sorted()
+        for (index,player) in arranged.enumerated() {
+            guard let fold = group.first(where:{$0.player == player}),
+                  !committed.contains(where:{
+                      $0.hand == hand && $0.kind == "action" &&
+                      $0.text == "\(player) folds."
+                  }),
+                  !result.contains(where:{$0.hand == hand && $0.text == "\(player) folds."})
+            else { continue }
+            let ordering = order == nil
+                ? "within_frame_order=UNKNOWN; display_order_is_not_execution_order; "
+                : "within_frame_order=INFERRED_FROM_FROZEN_DEALT_IN_RING; "
+            let sequence = order == nil ? "UNORDERED" :
+                String(format:"%03d/%03d",index+1,arranged.count)
+            let proof =
+                "PHYSICAL_PREFLOP_FOLD_CERTIFIED; sequence=\(sequence); " +
+                "actor=\(player); physical_action_frame=\(fold.actionFrame); " +
+                "first_missing_cards_frame=\(f); confirmation_frame=\(confirmed); " +
+                ordering +
+                (fold.timeout ? "execution=SITTING_OUT_TRANSITION_AND_CARD_LOSS; " :
+                    "execution=FOLD_OVERLAY_AND_CARD_LOSS; ") +
+                "stable_named_cards; present_twice_then_absent_twice; " +
+                "red_and_face_up_pairs_checked; same_street_stack_unchanged_within_0.01_BB; " +
+                "dealer_icon_not_certified; other_unseen_actions_UNKNOWN; " +
+                "original fingerprints: " + ids.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
+            result.append(Event(
+                frame:confirmed,hand:hand,kind:"action",basis:"inferred",
+                text:"\(player) folds.",evidence:proof
+            ))
+        }
+    }
+    return result.sorted {
+        if $0.frame != $1.frame { return $0.frame < $1.frame }
+        return $0.evidence < $1.evidence
+    }
+}
+
+func physicalPreflopFoldOrderNote(_ event: Event) -> String {
+    guard event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED"),
+          event.evidence.contains("within_frame_order=UNKNOWN") else { return "" }
+    return " [physical fold confirmed; within-frame order UNKNOWN; display order is not execution order]"
+}
+
+
+
 // A confirmation event is published one frame after both rapid folds.
 // Actual action interval and inferred order remain explicit in provenance.
 // No other simultaneous-action pair is automatically promoted.
@@ -10449,6 +11170,94 @@ func recoveredOpeningPreflopFolds(
     let laterNames = laterSameHandFoldNames(overlays, ocr)
     var out = [Event]()
 
+    // A malformed OCR name is not canonicalized or borrowed from another
+    // hand.  Two later readable nameplates may explain a preceding stable
+    // glyph ambiguity at this exact seat, with every intervening frame owned
+    // by the same hand and carrying the same stack.  The event stays inferred
+    // and is published only after those later identity frames exist.
+    func delayedPriorName(
+        _ link: LaterSeatNameEvidence, _ label: LocalOverlayCandidate
+    ) -> String? {
+        let f = link.overlayFrame
+        guard f >= 3, link.nameplateFrames.count == 2,
+              link.nameplateFrames[1] == link.nameplateFrames[0]+1,
+              link.nameplateFrames[0] > f,
+              link.nameplateFrames[1] <= ocr.count,
+              plausibleACRPlayerName(link.playerCandidate)
+        else { return nil }
+
+        let end = link.nameplateFrames[1]
+        var rawPrior: String?
+        var priorStack: Decimal?
+        for n in (f-2)...end {
+            let row = ocr[n-1]
+            guard row.frame == n, row.capture.error == nil,
+                  currentLocalHand(row.capture) == link.hand
+            else { return nil }
+            let physical = cards[n-1]
+            let street = board[n-1]
+            guard physical.frame == n, physical.hand == link.hand,
+                  physical.sourceFingerprint == row.sourceFingerprint,
+                  street.frame == n, street.hand == link.hand,
+                  street.sourceFingerprint == row.sourceFingerprint,
+                  street.visibleBoardCount == 0
+            else { return nil }
+            let seatCards = (physical.pairs + (physical.faceUpPairs ?? [])).filter {
+                abs($0.x-label.x) < 0.03 &&
+                (1.0-label.y)-$0.y > 0.03 &&
+                (1.0-label.y)-$0.y < 0.085
+            }
+            guard (n < f ? seatCards.count == 1 : seatCards.isEmpty)
+            else { return nil }
+            let plates = row.capture.lines.filter {
+                $0.confidence >= 0.8 &&
+                abs($0.x-label.x) < 0.028 &&
+                abs($0.y-label.y) < 0.028
+            }
+            guard plates.count == 1, let plate = plates.first else { return nil }
+            let raw = plate.text.trimmingCharacters(in: .whitespaces)
+            if n < f {
+                guard raw.range(of: "^[A-Za-z0-9_|]{3,31}$",
+                                options: .regularExpression) != nil,
+                      raw.filter({ $0 == "|" }).count == 1,
+                      !plausibleACRPlayerName(raw),
+                      rawPrior == nil || rawPrior == raw
+                else { return nil }
+                let a = Array(raw), b = Array(link.playerCandidate)
+                guard a.count == b.count,
+                      zip(a,b).allSatisfy({ pair in
+                          pair.0 == pair.1 ||
+                          (pair.0 == "|" && (pair.1 == "I" || pair.1 == "l"))
+                      })
+                else { return nil }
+                rawPrior = raw
+            } else if n < link.nameplateFrames[0] {
+                guard ["FOLD", "FOLDR"].contains(raw.uppercased())
+                else { return nil }
+            } else {
+                guard raw == link.playerCandidate else { return nil }
+            }
+
+            let stacks = row.capture.lines.compactMap { line -> Decimal? in
+                let text = line.text.trimmingCharacters(in: .whitespaces)
+                guard line.confidence >= 0.8,
+                      abs(line.x-plate.x) < 0.024,
+                      plate.y-line.y > 0.028 && plate.y-line.y < 0.06,
+                      text.range(of: "^[0-9]{1,4}(\\.[0-9]{1,3})?\\s*BB$",
+                                 options: [.regularExpression, .caseInsensitive]) != nil
+                else { return nil }
+                return Decimal(string: String(text.dropLast(2))
+                    .trimmingCharacters(in: .whitespaces),
+                    locale: Locale(identifier: "en_US_POSIX"))
+            }
+            guard stacks.count == 1, let value = stacks.first,
+                  priorStack == nil || priorStack == value
+            else { return nil }
+            priorStack = value
+        }
+        return rawPrior
+    }
+
     for link in laterNames {
         let f = link.overlayFrame
         let name = link.playerCandidate
@@ -10459,7 +11268,6 @@ func recoveredOpeningPreflopFolds(
               button.confirmedFrame > f,
               let bb = button.clockwiseRing.firstIndex(of: button.bigBlind),
               button.clockwiseRing.count >= 3,
-              button.clockwiseRing[(bb+1) % button.clockwiseRing.count] == name,
               let label = overlays.first(where: {
                   $0.hand == link.hand && $0.frame == f &&
                   $0.label == "FOLD" && $0.confidence >= 0.8 &&
@@ -10476,12 +11284,17 @@ func recoveredOpeningPreflopFolds(
               })
         else { continue }
 
+        let rawPriorName = delayedPriorName(link, label)
+        let isOpeningActor =
+            button.clockwiseRing[(bb+1) % button.clockwiseRing.count] == name
+        guard isOpeningActor || rawPriorName != nil else { continue }
+
         let publishFrame = max(button.confirmedFrame, link.nameplateFrames[1])
         let owned = [
             f-1,f,f+1,link.nameplateFrames[0],
             link.nameplateFrames[1],button.firstFrame,
             button.confirmedFrame
-        ]
+        ] + (rawPriorName == nil ? [] : Array((f-2)...publishFrame))
 
         guard publishFrame <= ocr.count && owned.allSatisfy({ n in
             n > 0 && n <= ocr.count &&
@@ -10537,19 +11350,31 @@ func recoveredOpeningPreflopFolds(
         }
 
         guard stableOthers &&
-              !overlays.contains(where: {
+              (rawPriorName != nil || !overlays.contains(where: {
                   $0.hand == link.hand &&
                   $0.frame < f && $0.label == "FOLD"
-              })
+              }))
         else { continue }
 
+        let identityProof: String
+        let recoveryKind: String
+        if let raw = rawPriorName {
+            recoveryKind = "DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "
+            identityProof = "original_frame=\(f); raw_prior_name=\(raw); " +
+                "prior_name_frames=\(f-2),\(f-1); " +
+                "canonical_name=\(name); glyph_identity_inferred_from_later_nameplates; " +
+                "same_hand_contiguous_seat_and_unchanged_stack; target_cards_absent_through_identity_confirmation; "
+        } else {
+            recoveryKind = "OPENING_PREFLOP_FOLD_RECONCILED; "
+            identityProof = "first_preflop_actor_after_big_blind=\(name); "
+        }
         let evidence =
-            "OPENING_PREFLOP_FOLD_RECONCILED; " +
+            recoveryKind +
             "physical_action_interval=\(f-1)->\(f); " +
             "confirmation_frame=\(publishFrame); " +
             "delayed_name_frames=\(link.nameplateFrames); " +
             "blind_ring_frames=\(button.firstFrame),\(button.confirmedFrame); " +
-            "first_preflop_actor_after_big_blind=\(name); " +
+            identityProof +
             "one_red_card_pair_present_then_two_absent; " +
             "no_other_card_loss; original fingerprints: " +
             owned.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
@@ -11940,17 +12765,25 @@ func corroboratedLaggedSmallBlindFolds(
 func evidenceBackedDisplayFrame(_ event: Event) -> Int {
     guard event.kind == "action" &&
           event.basis == "inferred" &&
-          (event.evidence.contains("STAGGERED_PREFLOP_FOLD_CERTIFIED") ||
+          (event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") ||
+           event.evidence.contains("STAGGERED_PREFLOP_FOLD_CERTIFIED") ||
            event.evidence.contains("LAGGED_BLIND_FOLD_CERTIFIED") ||
            event.evidence.contains("OPENING_PREFLOP_FOLD_RECONCILED; PRIOR_NAMEPLATE") ||
-           event.evidence.contains("ALL_IN_PHYSICAL_CERTIFIED"))
+           event.evidence.contains("ALL_IN_PHYSICAL_CERTIFIED") ||
+           event.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "))
     else { return event.frame }
 
-    let marker = event.evidence.contains(
+    let marker = (event.evidence.contains(
         "STAGGERED_PREFLOP_FOLD_CERTIFIED"
-    ) ? "physical_action_frame=" : "physical_overlay_frame="
+    ) || event.evidence.contains(
+        "PHYSICAL_PREFLOP_FOLD_CERTIFIED"
+    )) ? "physical_action_frame=" : "physical_overlay_frame="
 
-    guard let range = event.evidence.range(of:marker)
+    let displayMarker = event.evidence.hasPrefix(
+        "DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "
+    ) ? "original_frame=" : marker
+
+    guard let range = event.evidence.range(of:displayMarker)
     else { return event.frame }
 
     let remainder = event.evidence[range.upperBound...]
