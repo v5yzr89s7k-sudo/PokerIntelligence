@@ -1254,6 +1254,395 @@ struct RecorderObservedWager: Codable, Equatable {
 
 // Display-only annotation for an existing durable action.
 // Never changes the event journal or claims a total bet/raise-to amount.
+
+// Read-only numeric annotation on an EXISTING committed action.
+// Do not modify Event, wager verification, or payout authority.
+
+// OCR fallback for rounded wagers and matched-total call displays.
+// Never authorizes an action: physical action eligibility is independent.
+func roundedOriginalWager(
+    _ action: LocalActionCandidate,
+    ocr: [LocalOCRFrame]
+) -> LocalDisplayedWager? {
+    let f = action.frame
+
+    guard f >= 2, f <= ocr.count,
+          action.beforeFrame == f - 1,
+          !action.sameFrameOrderUnknown,
+          action.labelConfidence >= 0.8,
+          ["BET", "RAISE", "CALL"].contains(action.overlay),
+          ocr[f-2].frame == f-1,
+          ocr[f-1].frame == f,
+          ocr[f-2].sourceFingerprint == action.beforeFingerprint,
+          ocr[f-1].sourceFingerprint == action.currentFingerprint,
+          ocr[f-2].capture.error == nil,
+          ocr[f-1].capture.error == nil,
+          currentLocalHand(ocr[f-2].capture) == action.hand,
+          currentLocalHand(ocr[f-1].capture) == action.hand,
+          let previous = Decimal(
+              string:action.beforeStackBB,
+              locale:Locale(identifier:"en_US_POSIX")
+          ),
+          let afterText = action.afterStackBB,
+          let current = Decimal(
+              string:afterText,
+              locale:Locale(identifier:"en_US_POSIX")
+          ),
+          previous > current, current >= 0
+    else { return nil }
+
+    let debit = previous-current
+    let tolerance = Decimal(
+        string:"0.01",
+        locale:Locale(identifier:"en_US_POSIX")
+    )!
+
+    func difference(_ a:Decimal,_ b:Decimal)->Decimal {
+        a >= b ? a-b : b-a
+    }
+
+    func amount(_ line:LocalOCRLine)->Decimal? {
+        let text = line.text.trimmingCharacters(in:.whitespaces)
+        guard text.range(
+            of:#"^[0-9]{1,4}(\.[0-9]{1,2})?\s*BB$"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil else { return nil }
+
+        return Decimal(
+            string:String(text.dropLast(2))
+                .trimmingCharacters(in:.whitespaces),
+            locale:Locale(identifier:"en_US_POSIX")
+        )
+    }
+
+    let potential = ocr[f-1].capture.lines.compactMap {
+        line -> (LocalOCRLine,Decimal)? in
+
+        guard line.confidence >= 0.8,
+              let value=amount(line), value > 0
+        else { return nil }
+
+        let dx=line.x-action.x
+        let dy=line.y-action.y
+        let distance=(dx*dx+dy*dy).squareRoot()
+
+        guard distance >= 0.075,
+              distance <= 0.20
+        else { return nil }
+
+        if action.overlay == "CALL" {
+            guard value > debit else { return nil }
+        } else {
+            guard difference(value,debit) <= tolerance
+            else { return nil }
+        }
+
+        return (line,value)
+    }
+
+    guard potential.count == 1 else { return nil }
+
+    let selected=potential[0]
+
+    let earlier=ocr[f-2].capture.lines.compactMap {
+        line -> Decimal? in
+
+        guard line.confidence >= 0.8,
+              abs(line.x-selected.0.x) < 0.03,
+              abs(line.y-selected.0.y) < 0.03
+        else { return nil }
+
+        return amount(line)
+    }
+
+    return LocalDisplayedWager(
+        amountBB:String(describing:selected.1),
+        text:selected.0.text,
+        confidence:selected.0.confidence,
+        x:selected.0.x,
+        y:selected.0.y,
+        priorDisplayedWagerBB:earlier.count == 1
+            ? String(describing:earlier[0]) : nil
+    )
+}
+
+func roundedWagerAnnotation(
+    _ event: Event,
+    candidates: [LocalActionCandidate],
+    ocr: [LocalOCRFrame],
+    board: [LocalBoardObservation],
+    frames: [Frame],
+    committed: [Event],
+    root: URL,
+    through cursor: Int
+) -> String {
+
+    let f = event.frame
+
+    guard event.kind == "action",
+          event.hand.count >= 8,
+          f >= 3,
+          f + 1 <= cursor,
+          f + 1 <= ocr.count,
+          f + 1 <= board.count,
+          f + 1 <= frames.count
+    else { return "" }
+
+    let matching = candidates.filter { c in
+        c.hand == event.hand &&
+        c.frame == f &&
+        ["BET","RAISE","CALL"].contains(c.overlay) &&
+        c.beforeFrame == f-1 &&
+        !c.sameFrameOrderUnknown &&
+        c.labelConfidence >= 0.8 &&
+        localSemanticText(c) == event.text
+    }
+
+    guard matching.count == 1,
+          let c = matching.first,
+          candidates.filter({
+              $0.hand == c.hand && $0.frame == f
+          }).count == 1,
+          let wager = c.displayedWager ?? roundedOriginalWager(c, ocr:ocr),
+          wager.confidence >= 0.8,
+          (c.overlay == "CALL" ||
+           wager.priorDisplayedWagerBB == nil)
+    else { return "" }
+
+    let locale = Locale(identifier:"en_US_POSIX")
+
+    func parse(_ text:String)->Decimal? {
+        Decimal(string:text,locale:locale)
+    }
+
+    func difference(_ a:Decimal,_ b:Decimal)->Decimal {
+        a >= b ? a-b : b-a
+    }
+
+    let tolerance = Decimal(
+        string:"0.01",locale:locale
+    )!
+
+    let old = ocr[f-2]
+    let now = ocr[f-1]
+    let next = ocr[f]
+
+    guard c.beforeFingerprint == old.sourceFingerprint,
+          c.currentFingerprint == now.sourceFingerprint,
+          c.beforeFingerprint != c.currentFingerprint,
+          [old,now,next].allSatisfy({
+              $0.capture.error == nil &&
+              currentLocalHand($0.capture) == c.hand
+          }),
+          [f-1,f,f+1].allSatisfy({ n in
+              let i = n-1
+              let fp = ocr[i].sourceFingerprint
+
+              guard ocr[i].frame == n,
+                    board[i].frame == n,
+                    board[i].hand == c.hand,
+                    board[i].sourceFingerprint == fp,
+                    frames[i].id == n,
+                    frames[i].file.hasPrefix("frames/"),
+                    !frames[i].file.contains(".."),
+                    let bytes = try? Data(
+                        contentsOf:root.appendingPathComponent(
+                            frames[i].file
+                        )
+                    )
+              else { return false }
+
+              return frameFingerprint(bytes) == fp
+          }),
+          let beforeStack = parse(c.beforeStackBB),
+          let afterText = c.afterStackBB,
+          let afterStack = parse(afterText),
+          let shown = parse(wager.amountBB),
+          beforeStack > afterStack,
+          afterStack >= 0,
+          shown > 0
+    else { return "" }
+
+    func readNumber(
+        _ text:String,total:Bool
+    )->Decimal? {
+
+        let pattern = total
+            ? #"^Total\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*BB\b"#
+            : #"^([0-9]+(?:\.[0-9]+)?)\s*BB$"#
+
+        let cleaned = text.trimmingCharacters(
+            in:.whitespacesAndNewlines
+        )
+
+        guard let regex = try? NSRegularExpression(
+            pattern:pattern,
+            options:[.caseInsensitive]
+        ),
+        let match = regex.firstMatch(
+            in:cleaned,
+            range:NSRange(cleaned.startIndex...,in:cleaned)
+        ),
+        let range = Range(
+            match.range(at:1),in:cleaned
+        )
+        else { return nil }
+
+        return parse(String(cleaned[range]))
+    }
+
+    func near(
+        _ line:LocalOCRLine,
+        _ x:Double,
+        _ y:Double,
+        _ dx:Double=0.03,
+        _ dy:Double=0.03
+    )->Bool {
+        abs(line.x-x) <= dx &&
+        abs(line.y-y) <= dy
+    }
+
+    func unique(
+        _ lines:[LocalOCRLine],
+        _ predicate:(LocalOCRLine)->Bool
+    )->LocalOCRLine? {
+
+        let found = lines.filter {
+            $0.confidence >= 0.8 && predicate($0)
+        }
+
+        return found.count == 1 ? found[0] : nil
+    }
+
+    func overlay(_ line:LocalOCRLine)->Bool {
+        near(line,c.x,c.y) &&
+        line.text.trimmingCharacters(
+            in:.whitespaces
+        ).uppercased() == c.overlay
+    }
+
+    guard unique(old.capture.lines,{
+              $0.text == c.player &&
+              near($0,c.x,c.y,0.04,0.04)
+          }) != nil,
+          !old.capture.lines.contains(where:overlay),
+          unique(now.capture.lines,overlay) != nil,
+          unique(next.capture.lines,overlay) != nil,
+          old.sourceFingerprint != now.sourceFingerprint,
+          now.sourceFingerprint != next.sourceFingerprint,
+          let oldStackLine = unique(old.capture.lines,{
+              near($0,c.x,c.y-0.042,0.025,0.023) &&
+              readNumber($0.text,total:false) != nil
+          }),
+          let newStackLine = unique(now.capture.lines,{
+              near($0,c.x,c.y-0.042,0.025,0.023) &&
+              readNumber($0.text,total:false) != nil
+          }),
+          let wagerLine = unique(now.capture.lines,{
+              near($0,wager.x,wager.y,0.025,0.03) &&
+              $0.text.trimmingCharacters(
+                  in:.whitespaces
+              ) == wager.text &&
+              readNumber($0.text,total:false) != nil
+          }),
+          let oldTotalLine = unique(old.capture.lines,{
+              readNumber($0.text,total:true) != nil
+          }),
+          let newTotalLine = unique(now.capture.lines,{
+              readNumber($0.text,total:true) != nil
+          }),
+          let oldStackOCR = readNumber(
+              oldStackLine.text,total:false),
+          let newStackOCR = readNumber(
+              newStackLine.text,total:false),
+          let wagerOCR = readNumber(
+              wagerLine.text,total:false),
+          let oldTotal = readNumber(
+              oldTotalLine.text,total:true),
+          let newTotal = readNumber(
+              newTotalLine.text,total:true),
+          oldStackOCR == beforeStack,
+          newStackOCR == afterStack,
+          wagerOCR == shown,
+          newTotal > oldTotal
+    else { return "" }
+
+    let debit = beforeStack-afterStack
+    let increase = newTotal-oldTotal
+
+    guard debit > 0,
+          increase > 0,
+          difference(debit,increase) <= tolerance
+    else { return "" }
+
+    if c.overlay == "CALL" {
+
+        // Earlier same-player wager on this street.
+        // A displayed matched amount is not a new contribution.
+        let earlier = candidates.filter { p in
+            p.hand == c.hand &&
+            p.player == c.player &&
+            p.frame < f &&
+            ["BET","RAISE"].contains(p.overlay) &&
+            !p.sameFrameOrderUnknown &&
+            committed.contains(where:{
+                $0.hand == c.hand &&
+                $0.frame == p.frame &&
+                $0.kind == "action" &&
+                $0.text == localSemanticText(p)
+            }) &&
+            p.frame <= board.count &&
+            board[p.frame-1].visibleBoardCount ==
+                board[f-1].visibleBoardCount
+        }.sorted {
+            $0.frame > $1.frame
+        }
+
+        guard let prior = earlier.first,
+              earlier.count == 1,
+              !candidates.contains(where:{
+                  $0.hand == c.hand &&
+                  $0.player == c.player &&
+                  $0.frame > prior.frame &&
+                  $0.frame < f
+              }),
+              let priorAmount =
+                  (prior.displayedWager ?? roundedOriginalWager(prior, ocr:ocr))?.amountBB,
+              let previous = parse(priorAmount),
+              difference(
+                  shown,previous+increase
+              ) <= tolerance,
+              (
+                  wager.priorDisplayedWagerBB == nil ||
+                  parse(wager.priorDisplayedWagerBB!) ==
+                      previous
+              )
+        else { return "" }
+
+        return " [OCR-RECONCILED CALL: " +
+            "matched wager \(wager.amountBB) BB; " +
+            "stack debit \(debit) BB; " +
+            "running Total +\(increase) BB; " +
+            "prior wager \(priorAmount) BB; " +
+            "rounding tolerance 0.01 BB; " +
+            "NOT an additional \(wager.amountBB) BB contribution; " +
+            "exact contribution unverified; " +
+            "original frames \(f-1)-\(f+1)]"
+    }
+
+    guard difference(shown,debit) <= tolerance,
+          difference(shown,increase) <= tolerance
+    else { return "" }
+
+    return " [OCR-RECONCILED \(c.overlay): " +
+        "displayed wager \(wager.amountBB) BB; " +
+        "stack debit \(debit) BB; " +
+        "running Total +\(increase) BB; " +
+        "rounding tolerance 0.01 BB; " +
+        "exact contribution and raise-to unverified; " +
+        "original frames \(f-1)-\(f+1)]"
+}
+
 func verifiedActionContributionSuffix(
     _ e:Event, _ proofs:[RecorderObservedWager],
     _ candidates:[LocalActionCandidate], _ ocr:[LocalOCRFrame],
@@ -2774,6 +3163,33 @@ actor Recorder {
     }
 
 
+    private var roundedWagerNoteCache = [String:String]()
+
+    func cachedRoundedWagerNote(_ event:Event)->String {
+        let key = "\(event.hand)|\(event.frame)|\(event.text)"
+
+        if let cached = roundedWagerNoteCache[key] {
+            return cached
+        }
+
+        let note = roundedWagerAnnotation(
+            event,
+            candidates:localActions,
+            ocr:localOCR,
+            board:localBoard,
+            frames:frames,
+            committed:events,
+            root:directory,
+            through:cursor
+        )
+
+        if !note.isEmpty {
+            roundedWagerNoteCache[key] = note
+        }
+
+        return note
+    }
+
     func publishHandArchives() throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
@@ -2834,7 +3250,19 @@ actor Recorder {
                 let physical = evidenceBackedDisplayFrame(e)
                 let timing = physical == e.frame ? "f\(e.frame)" :
                     "f\(physical) (confirmed f\(e.frame))"
-                lines.append("\(timing) [\(e.kind)/\(e.basis)] \(e.text)")
+                let exactNote =
+                    verifiedActionContributionSuffix(
+                        e,recorderWagerEvidence,localActions,
+                        localOCR,through:cursor
+                    )
+
+                let roundedNote = exactNote.isEmpty
+                    ? cachedRoundedWagerNote(e) : ""
+
+                lines.append(
+                    "\(timing) [\(e.kind)/\(e.basis)] " +
+                    "\(e.text)\(exactNote)\(roundedNote)"
+                )
                 lines.append("  evidence: \(e.evidence)")
             }
             try update("hand_\(hand).txt",Data((lines.joined(separator:"\n")+"\n").utf8))
@@ -3069,9 +3497,15 @@ actor Recorder {
 
                 for entry in ordered {
                     let event = entry.element
-                    let note = verifiedActionContributionSuffix(
-                        event,recorderWagerEvidence,localActions,localOCR,through:cursor
-                    )
+                    let exactNote =
+                        verifiedActionContributionSuffix(
+                            event,recorderWagerEvidence,
+                            localActions,localOCR,through:cursor
+                        )
+
+                    let note = exactNote.isEmpty
+                        ? cachedRoundedWagerNote(event)
+                        : exactNote
                     let physical = evidenceBackedDisplayFrame(event)
 
                     if physical != event.frame {
@@ -5480,8 +5914,75 @@ func live354RecorderWagerReplay(
         input.appendingPathComponent("current_hand.txt"))
 
 
-    let shown = String(decoding:current,as:UTF8.self)
+    let rawShown = String(decoding:current,as:UTF8.self)
     let originalText = String(decoding:historical,as:UTF8.self)
+
+    // Preserve the historical presentation byte-for-byte except
+    // for independently reproducible numeric annotations.
+    // All original contribution and chronology tests remain active.
+    let roundedRegex = try NSRegularExpression(
+        pattern:#" \[OCR-RECONCILED (?:BET|RAISE|CALL): [^\]\n]*\]"#
+    )
+
+    let roundedRange = NSRange(
+        rawShown.startIndex...,in:rawShown
+    )
+
+    let roundedActual = roundedRegex.matches(
+        in:rawShown,range:roundedRange
+    ).compactMap { match -> String? in
+        guard let range = Range(match.range,in:rawShown)
+        else { return nil }
+
+        return String(rawShown[range])
+    }
+
+    let proofOCR = await recorder.localOCR
+    let proofActions = await recorder.localActions
+    let proofBoards = await recorder.localBoard
+    let proofFrames = await recorder.frames
+
+    let roundedExpected = events.filter {
+        $0.hand == "2874689539" && $0.kind == "action"
+    }.compactMap { event -> String? in
+
+        let exact = verifiedActionContributionSuffix(
+            event,wagers,proofActions,proofOCR,through:354
+        )
+
+        guard exact.isEmpty else { return nil }
+
+        let added = roundedWagerAnnotation(
+            event,
+            candidates:proofActions,
+            ocr:proofOCR,
+            board:proofBoards,
+            frames:proofFrames,
+            committed:events,
+            root:temp,
+            through:354
+        )
+
+        return added.isEmpty ? nil : added
+    }
+
+    try require(
+        roundedActual.sorted() == roundedExpected.sorted(),
+        "HISTORICAL_ROUNDED_SUFFIX_NOT_REPRODUCIBLE"
+    )
+
+    // Remove only the independently verified additional notes
+    // when comparing against the old byte-for-byte baseline.
+    // The actual published file retains these annotations.
+    let shown = roundedRegex.stringByReplacingMatches(
+        in:rawShown,
+        range:roundedRange,
+        withTemplate:""
+    )
+
+    print(
+        "HISTORICAL_ADDITIVE_NOTES_VERIFIED count=\(roundedActual.count)"
+    )
 
     let pattern = #" \[OBSERVED CONTRIBUTION \+[0-9]+(?:\.[0-9]{1,2})? BB; NOT total bet/raise-to; source frames [0-9]+->[0-9]+\]"#
     let regex = try NSRegularExpression(pattern:pattern)
