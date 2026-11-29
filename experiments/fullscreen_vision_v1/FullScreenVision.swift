@@ -1260,6 +1260,20 @@ struct RecorderObservedWager: Codable, Equatable {
 
 // OCR fallback for rounded wagers and matched-total call displays.
 // Never authorizes an action: physical action eligibility is independent.
+// Reconcile a CALL's newly debited chips with its matched street total.
+// The prior amount may be a blind or an earlier wager, never an added debit.
+func roundedCallDebitMatches(
+    matched:Decimal, prior:Decimal, debit:Decimal
+) -> Bool {
+    guard matched > 0, prior >= 0, debit > 0 else { return false }
+    let remainder = matched-prior
+    let difference = remainder >= debit ? remainder-debit : debit-remainder
+    let tolerance = Decimal(
+        string:"0.01",locale:Locale(identifier:"en_US_POSIX")
+    )!
+    return difference <= tolerance
+}
+
 func roundedOriginalWager(
     _ action: LocalActionCandidate,
     ocr: [LocalOCRFrame]
@@ -1331,7 +1345,20 @@ func roundedOriginalWager(
         else { return nil }
 
         if action.overlay == "CALL" {
-            guard value > debit else { return nil }
+            let prior = ocr[f-2].capture.lines.compactMap {
+                old -> Decimal? in
+                guard old.confidence >= 0.8,
+                      abs(old.x-line.x) < 0.03,
+                      abs(old.y-line.y) < 0.03
+                else { return nil }
+                return amount(old)
+            }
+
+            guard prior.count <= 1,
+                  roundedCallDebitMatches(
+                      matched:value,prior:prior.first ?? 0,debit:debit
+                  )
+            else { return nil }
         } else {
             guard difference(value,debit) <= tolerance
             else { return nil }
@@ -1521,6 +1548,75 @@ func roundedWagerAnnotation(
         ).uppercased() == c.overlay
     }
 
+    // An unreadable immediate Total may be corroborated only inside the
+    // existing next-frame confirmation window. Keep the strict parser intact.
+    let oldTotals = old.capture.lines.filter {
+        $0.confidence >= 0.8 && readNumber($0.text,total:true) != nil
+    }
+    let currentTotals = now.capture.lines.filter {
+        $0.confidence >= 0.8 && readNumber($0.text,total:true) != nil
+    }
+    let sameActionStreet = [old.frame,now.frame].allSatisfy { n in
+        n >= 1 && n <= board.count &&
+        board[n-1].visibleBoardCount == board[f-1].visibleBoardCount
+    } && [0,3,4,5].contains(board[f-1].visibleBoardCount)
+    let sameStreet = sameActionStreet &&
+        board[next.frame-1].visibleBoardCount == board[f-1].visibleBoardCount
+
+    func totalLabel(_ line:LocalOCRLine)->Bool {
+        line.text.trimmingCharacters(in:.whitespacesAndNewlines).range(
+            of:#"^Total\s*:"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+    }
+
+    func malformedTotalPrefix(_ line:LocalOCRLine)->Decimal? {
+        let text = line.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(
+            pattern:#"^Total\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*BB[A-Za-z]+$"#,
+            options:[.caseInsensitive]
+        ),
+        let match = regex.firstMatch(
+            in:text,range:NSRange(text.startIndex...,in:text)
+        ),
+        let range = Range(match.range(at:1),in:text)
+        else { return nil }
+        return parse(String(text[range]))
+    }
+
+    var confirmedTotal:LocalOCRLine? = nil
+    var totalEvidence = ""
+    if currentTotals.count == 1 {
+        // A parseable contradictory Total is never replaced by a later value.
+        confirmedTotal = currentTotals[0]
+    } else if currentTotals.isEmpty && c.overlay == "CALL" {
+        let currentLabels = now.capture.lines.filter(totalLabel)
+        let nextLabels = next.capture.lines.filter(totalLabel)
+        guard sameStreet,
+              oldTotals.count == 1,
+              currentLabels.count == 1,
+              nextLabels.count == 1,
+              currentLabels[0].confidence >= 0.8,
+              nextLabels[0].confidence >= 0.8,
+              let prefix = malformedTotalPrefix(currentLabels[0]),
+              let clean = readNumber(nextLabels[0].text,total:true),
+              prefix == clean,
+              unique(next.capture.lines,overlay) != nil,
+              let settledStackLine = unique(next.capture.lines,{
+                  near($0,c.x,c.y-0.042,0.025,0.023) &&
+                  readNumber($0.text,total:false) != nil
+              }),
+              readNumber(settledStackLine.text,total:false) == afterStack,
+              !candidates.contains(where:{
+                  $0.hand == c.hand && $0.frame == f+1 &&
+                  ["BET","RAISE","CALL","ALL-IN"].contains($0.overlay)
+              })
+        else { return "" }
+        confirmedTotal = nextLabels[0]
+        totalEvidence = "running Total confirmed at frame \(f+1) " +
+            "against frame \(f) numeric prefix; "
+    }
+
     guard unique(old.capture.lines,{
               $0.text == c.player &&
               near($0,c.x,c.y,0.04,0.04)
@@ -1545,12 +1641,9 @@ func roundedWagerAnnotation(
               ) == wager.text &&
               readNumber($0.text,total:false) != nil
           }),
-          let oldTotalLine = unique(old.capture.lines,{
-              readNumber($0.text,total:true) != nil
-          }),
-          let newTotalLine = unique(now.capture.lines,{
-              readNumber($0.text,total:true) != nil
-          }),
+          oldTotals.count == 1,
+          let oldTotalLine = oldTotals.first,
+          let newTotalLine = confirmedTotal,
           let oldStackOCR = readNumber(
               oldStackLine.text,total:false),
           let newStackOCR = readNumber(
@@ -1576,57 +1669,70 @@ func roundedWagerAnnotation(
     else { return "" }
 
     if c.overlay == "CALL" {
+        let originalPriorLines = old.capture.lines.filter {
+            $0.confidence >= 0.8 &&
+            near($0,wager.x,wager.y,0.03,0.03) &&
+            readNumber($0.text,total:false) != nil
+        }
+        guard sameActionStreet,
+              originalPriorLines.count <= 1,
+              old.capture.lines.filter(totalLabel).count == 1,
+              now.capture.lines.filter(totalLabel).count == 1
+        else { return "" }
 
-        // Earlier same-player wager on this street.
-        // A displayed matched amount is not a new contribution.
+        let originalPrior = originalPriorLines.first.flatMap {
+            readNumber($0.text,total:false)
+        } ?? 0
+        guard roundedCallDebitMatches(
+                  matched:shown,prior:originalPrior,debit:debit
+              ),
+              roundedCallDebitMatches(
+                  matched:shown,prior:originalPrior,debit:increase
+              ),
+              (wager.priorDisplayedWagerBB == nil ||
+               parse(wager.priorDisplayedWagerBB!) == originalPrior)
+        else { return "" }
+
+        var priorEvidence = originalPriorLines.isEmpty
+            ? "prior displayed wager not observed; "
+            : "prior displayed wager \(originalPrior) BB " +
+              "on original frame \(f-1); "
+
+        // Preserve the prior verified annotation when its historical action
+        // agrees with the original before-frame. Multiple prior actions do
+        // not invalidate the immediate physical contribution equation.
         let earlier = candidates.filter { p in
-            p.hand == c.hand &&
-            p.player == c.player &&
-            p.frame < f &&
+            p.hand == c.hand && p.player == c.player &&
+            p.frame >= 1 && p.frame < f &&
             ["BET","RAISE"].contains(p.overlay) &&
             !p.sameFrameOrderUnknown &&
             committed.contains(where:{
-                $0.hand == c.hand &&
-                $0.frame == p.frame &&
-                $0.kind == "action" &&
-                $0.text == localSemanticText(p)
-            }) &&
-            p.frame <= board.count &&
-            board[p.frame-1].visibleBoardCount ==
-                board[f-1].visibleBoardCount
-        }.sorted {
-            $0.frame > $1.frame
+                $0.hand == c.hand && $0.frame == p.frame &&
+                $0.kind == "action" && $0.text == localSemanticText(p)
+            }) && p.frame <= board.count &&
+            board[p.frame-1].visibleBoardCount == board[f-1].visibleBoardCount
         }
-
-        guard let prior = earlier.first,
-              earlier.count == 1,
-              !candidates.contains(where:{
-                  $0.hand == c.hand &&
-                  $0.player == c.player &&
-                  $0.frame > prior.frame &&
-                  $0.frame < f
-              }),
-              let priorAmount =
-                  (prior.displayedWager ?? roundedOriginalWager(prior, ocr:ocr))?.amountBB,
-              let previous = parse(priorAmount),
-              difference(
-                  shown,previous+increase
-              ) <= tolerance,
-              (
-                  wager.priorDisplayedWagerBB == nil ||
-                  parse(wager.priorDisplayedWagerBB!) ==
-                      previous
-              )
-        else { return "" }
+        if earlier.count == 1,
+           let prior = earlier.first,
+           !candidates.contains(where:{
+               $0.hand == c.hand && $0.player == c.player &&
+               $0.frame > prior.frame && $0.frame < f
+           }),
+           let priorAmount =
+               (prior.displayedWager ?? roundedOriginalWager(prior,ocr:ocr))?.amountBB,
+           parse(priorAmount) == originalPrior {
+            priorEvidence = "prior wager \(priorAmount) BB; "
+        }
 
         return " [OCR-RECONCILED CALL: " +
             "matched wager \(wager.amountBB) BB; " +
             "stack debit \(debit) BB; " +
             "running Total +\(increase) BB; " +
-            "prior wager \(priorAmount) BB; " +
+            priorEvidence +
             "rounding tolerance 0.01 BB; " +
             "NOT an additional \(wager.amountBB) BB contribution; " +
             "exact contribution unverified; " +
+            totalEvidence +
             "original frames \(f-1)-\(f+1)]"
     }
 
