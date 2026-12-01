@@ -272,49 +272,12 @@ struct CommittedFold: Codable, Equatable {
 
 func committedFoldFacts(_ events: [Event]) -> [CommittedFold] {
     var facts = [CommittedFold]()
-    var seen = Set<String>()
-
-    for e in events {
-        let physicallyCertified = e.basis == "inferred" &&
-            (e.evidence.hasPrefix("PHYSICAL_PREFLOP_FOLD_CERTIFIED; ") ||
-             e.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; ") ||
-             e.evidence.hasPrefix("PHYSICAL_ACTION_BATCH_CERTIFIED; ") ||
-             e.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "))
-        guard e.kind == "action",
-              e.basis == "observed" || physicallyCertified,
-              !e.hand.isEmpty else { continue }
-
-        let words = e.text.split(whereSeparator: { $0.isWhitespace })
-
-        guard words.count >= 2,
-              words.last!.lowercased().trimmingCharacters(
-                  in: .punctuationCharacters
-              ) == "folds" else { continue }
-
-        let player = String(
-            words[words.count - 2]
-        ).trimmingCharacters(in: .punctuationCharacters)
-
-        guard player.range(
-            of: "^[A-Za-z0-9_]{2,64}$",
-            options: .regularExpression
-        ) != nil else { continue }
-
-        let proof = e.evidence.lowercased()
-
-        guard proof.contains("fold") &&
-              proof.contains(player.lowercased()) else { continue }
-
-        let key = e.hand + "\u{001f}" + player.lowercased()
-
-        if seen.insert(key).inserted {
-            facts.append(CommittedFold(
-                hand: e.hand,
-                player: player,
-                frame: e.frame,
-                evidence: e.evidence
-            ))
-        }
+    var seen = Set<FoldEpisodeKey>()
+    for event in events {
+        guard let fold = canonicalFoldIdentity(event),
+              seen.insert(fold.key).inserted else { continue }
+        facts.append(CommittedFold(hand:event.hand,player:fold.player,
+            frame:event.frame,evidence:event.evidence))
     }
     return facts
 }
@@ -337,15 +300,24 @@ func committedFoldLedger(_ events: [Event]) -> String {
 struct FoldEpisodeKey: Hashable {
     let hand: String, player: String
 }
-func foldEpisodeKey(_ event: Event) -> FoldEpisodeKey? {
-    guard let fact = committedFoldFacts([event]).first else {
-        return nil
-    }
-    return FoldEpisodeKey(
-        hand: fact.hand,
-        player: fact.player.lowercased()
-    )
+// Identity of an already accepted canonical action, independent of the
+// evidence route that discovered it. This does not certify new evidence.
+// Raw snapshots and action episodes never become fold facts here.
+func canonicalFoldIdentity(_ event: Event) -> (player:String,key:FoldEpisodeKey)? {
+    guard event.kind == "action",
+          event.basis == "observed" || event.basis == "inferred",
+          !event.hand.isEmpty,
+          event.hand == event.hand.trimmingCharacters(in:.whitespacesAndNewlines),
+          event.text.hasSuffix(" folds.") else { return nil }
+    let player = String(event.text.dropLast(" folds.".count))
+    guard player == player.trimmingCharacters(in:.whitespacesAndNewlines),
+          plausibleACRPlayerName(player) else { return nil }
+    return (player,FoldEpisodeKey(hand:event.hand,player:player.lowercased()))
 }
+func foldEpisodeKey(_ event: Event) -> FoldEpisodeKey? {
+    canonicalFoldIdentity(event)?.key
+}
+
 func foldEpisodesWithoutRepeats(
     _ incoming: [Event], after prior: [Event]
 ) -> (accepted: [Event], suppressed: [Event]) {
@@ -2775,7 +2747,8 @@ func verifiedRiverAllIns(
 
 
 // Certify a physical ALL-IN without claiming street, payout or raise-to.
-// Five frame-owned original images, named cards and blinds must agree.
+// Five original images establish the actor's own named cards and action.
+// Earlier blind observations add context; uncaptured blinds do not block it.
 func verifiedFiveFrameAllIns(
     actions:[LocalActionCandidate], ocr:[LocalOCRFrame],
     boards:[LocalBoardObservation], cards:[FrameCardPairs],
@@ -2804,11 +2777,6 @@ func verifiedFiveFrameAllIns(
               member.confirmedFrame==member.priorFrame+1,
               member.confirmedFrame<f-1,
               member.sourceFingerprints.count==2,
-              let blind=blinds[hand],
-              blind.hand==hand,
-              blind.firstFrame>=1,
-              blind.confirmedFrame==blind.firstFrame+1,
-              blind.confirmedFrame<f,
               !committed.contains(where:{
                   $0.hand==hand && $0.kind=="action" &&
                   ($0.text=="\(c.player) folds." ||
@@ -2879,12 +2847,6 @@ func verifiedFiveFrameAllIns(
         original(
             member.confirmedFrame,
             member.sourceFingerprints[1]),
-        original(
-            blind.firstFrame,
-            blind.firstFingerprint),
-        original(
-            blind.confirmedFrame,
-            blind.confirmedFingerprint),
         namedCardPresence(
             previous:ocr[member.priorFrame-1],
             current:ocr[member.confirmedFrame-1],
@@ -3029,6 +2991,15 @@ func verifiedFiveFrameAllIns(
                 "normal_rounding_tolerance=0.01 BB; "
         }
 
+        var blindEvidence = "blind_original_images=UNKNOWN; blind_positions=UNKNOWN; "
+        if let blind=blinds[hand], blind.hand==hand,
+           blind.firstFrame>=1,
+           blind.confirmedFrame==blind.firstFrame+1,
+           blind.confirmedFrame<f,
+           original(blind.firstFrame,blind.firstFingerprint),
+           original(blind.confirmedFrame,blind.confirmedFingerprint) {
+            blindEvidence = "blind_original_images=\(blind.firstFrame),\(blind.confirmedFrame); "
+        }
         let evidence =
             "ALL_IN_PHYSICAL_CERTIFIED; FIVE_ORIGINAL_FRAMES; " +
             "street_UNVERIFIED; " +
@@ -3038,8 +3009,7 @@ func verifiedFiveFrameAllIns(
             "displayed_wager=\(wager.amountBB) BB; " +
             contributionEvidence +
             "named_cards_earlier=\(member.confirmedFrame); " +
-            "blind_original_images=" +
-            "\(blind.firstFrame),\(blind.confirmedFrame); " +
+            blindEvidence +
             "pot_and_raise_to_UNKNOWN; fingerprints: " +
             observed.map {
                 ocr[$0-1].sourceFingerprint
