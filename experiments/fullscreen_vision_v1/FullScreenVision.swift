@@ -277,7 +277,9 @@ func committedFoldFacts(_ events: [Event]) -> [CommittedFold] {
     for e in events {
         let physicallyCertified = e.basis == "inferred" &&
             (e.evidence.hasPrefix("PHYSICAL_PREFLOP_FOLD_CERTIFIED; ") ||
-             e.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "))
+             e.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; ") ||
+             e.evidence.hasPrefix("PHYSICAL_ACTION_BATCH_CERTIFIED; ") ||
+             e.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "))
         guard e.kind == "action",
               e.basis == "observed" || physicallyCertified,
               !e.hand.isEmpty else { continue }
@@ -364,6 +366,188 @@ func foldEpisodesAreUnique(_ events: [Event]) -> Bool {
         events, after: []
     ).suppressed.isEmpty
 }
+
+// One physical ALL-IN execution may have several independent proofs.
+// Keep event identity unchanged; deduplicate only this certified execution key.
+struct CertifiedAllInExecutionKey: Hashable {
+    let hand: String
+    let player: String
+    let physicalFrame: Int
+}
+
+func certifiedAllInExecutionKey(_ event: Event) -> CertifiedAllInExecutionKey? {
+    guard event.kind == "action",
+          event.evidence.hasPrefix("ALL_IN_PHYSICAL_CERTIFIED;"),
+          let boundary = event.text.range(of:" goes all-in"),
+          event.text[boundary.upperBound...].hasPrefix(" (") ||
+            event.text[boundary.upperBound...] == "." else { return nil }
+    let player = String(event.text[..<boundary.lowerBound])
+    guard plausibleACRPlayerName(player), !event.hand.isEmpty else { return nil }
+    let fields = event.evidence.split(separator:";").map {
+        $0.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    let rawFrames = fields.filter { $0.hasPrefix("physical_overlay_frame=") }
+    guard rawFrames.count == 1,
+          let frame = Int(rawFrames[0].dropFirst("physical_overlay_frame=".count)),
+          frame > 0, frame <= event.frame else { return nil }
+    for prefix in ["actor=", "player="] {
+        let names = fields.filter { $0.hasPrefix(prefix) }
+        guard names.count <= 1 else { return nil }
+        if let raw = names.first,
+           String(raw.dropFirst(prefix.count)).lowercased() != player.lowercased() {
+            return nil
+        }
+    }
+    return CertifiedAllInExecutionKey(hand:event.hand,
+        player:player.lowercased(),physicalFrame:frame)
+}
+
+func certifiedAllInsWithoutRepeats(
+    _ incoming: [Event], after prior: [Event]
+) -> (accepted: [Event], suppressed: [Event]) {
+    var seen = Set(prior.compactMap(certifiedAllInExecutionKey))
+    var accepted = [Event](), suppressed = [Event]()
+    for event in incoming {
+        if let key = certifiedAllInExecutionKey(event), !seen.insert(key).inserted {
+            suppressed.append(event)
+        } else {
+            accepted.append(event)
+        }
+    }
+    // No text, amount or proof is merged. The complete suppressed Event is
+    // retained in the receipt and the original Reading in the checkpoint.
+    return (accepted,suppressed)
+}
+
+// A KO WIN graphic covers the nameplate; ordinary WINNER graphics sit above
+// it. Only this exact completed label enables the separate geometry below.
+func localKOWinnerSignals(_ lines: [LocalOCRLine]) -> [LocalOCRLine] {
+    lines.filter {
+        $0.confidence >= 0.8 &&
+        $0.text.trimmingCharacters(in:.whitespacesAndNewlines).uppercased() == "KO WIN"
+    }.map { LocalOCRLine(text:"WINNER",confidence:$0.confidence,x:$0.x,y:$0.y) }
+}
+
+func isLocalKOWinner(_ candidate: LocalOverlayCandidate,
+                     _ history: [LocalOCRFrame]) -> Bool {
+    guard candidate.label == "WINNER",
+          let row = history.first(where:{$0.frame == candidate.frame}) else { return false }
+    return localKOWinnerSignals(row.capture.lines).filter {
+        abs($0.x-candidate.x) < 0.030 && abs($0.y-candidate.y) < 0.025
+    }.count == 1
+}
+
+func retainedKOWinnerName(_ candidate: LocalOverlayCandidate,
+                        history: [LocalOCRFrame]) -> String? {
+    guard isLocalKOWinner(candidate,history), let hand = candidate.hand,
+          candidate.frame >= 3 else { return nil }
+    let end = candidate.frame
+    let start = max(1,end-8)
+    let rows = history.filter { $0.frame >= start && $0.frame <= end }
+        .sorted { $0.frame < $1.frame }
+    guard rows.map(\.frame) == Array(start...end), rows.allSatisfy({
+        $0.capture.error == nil && currentLocalHand($0.capture) == hand
+    }) else { return nil }
+    var named = [String:Set<Int>]()
+    for row in rows where row.frame < end {
+        let possible = row.capture.lines.filter { line in
+            let name = line.text.trimmingCharacters(in:.whitespaces)
+            return line.confidence >= 0.8 && plausibleACRPlayerName(name) &&
+                name.uppercased() != "KNOCKOUT" &&
+                abs(line.x-candidate.x) < 0.045 &&
+                abs(line.y-candidate.y) < 0.035 &&
+                row.capture.lines.filter { stack in
+                    stack.confidence >= 0.8 && abs(stack.x-line.x) < 0.028 &&
+                    line.y-stack.y > 0.025 && line.y-stack.y < 0.065 &&
+                    stack.text.trimmingCharacters(in:.whitespaces).range(
+                        of:#"^[0-9]{1,4}(\.[0-9]{1,3})?\s*BB$"#,
+                        options:[.regularExpression,.caseInsensitive]) != nil
+                }.count == 1
+        }
+        if possible.count == 1 {
+            named[possible[0].text.trimmingCharacters(in:.whitespaces),default:[]]
+                .insert(row.frame)
+        }
+    }
+    let stable = named.filter { _, frames in
+        frames.contains { frames.contains($0-1) }
+    }
+    guard stable.count == 1, let entry = stable.first,
+          entry.value.contains(where:{ n in
+              n >= end-2 && entry.value.contains(n-1)
+          }) else { return nil }
+    return entry.key
+}
+
+func withRetainedKOWinnerSeat(_ c: LocalOverlayCandidate,
+                            history: [LocalOCRFrame]) -> LocalOverlayCandidate {
+    LocalOverlayCandidate(previous_frame:c.previous_frame,frame:c.frame,
+        previous_fingerprint:c.previous_fingerprint,current_fingerprint:c.current_fingerprint,
+        hand:c.hand,label:c.label,previous_name_same_position:nil,
+        retained_seat_name:retainedKOWinnerName(c,history:history),
+        confidence:c.confidence,x:c.x,y:c.y)
+}
+
+func localWinnerEvidenceLabel(_ candidate: LocalOverlayCandidate,
+                             _ history: [LocalOCRFrame]) -> String {
+    // The common result validator requires an explicit WINNER proof token.
+    // Preserve the actual label while identifying its normalized meaning.
+    isLocalKOWinner(candidate,history) ? "KO WIN (WINNER)" : "WINNER"
+}
+
+// Pure fixtures: no frame/actor constants in production recognition.
+func certifiedAllInAndKOWinnerSelfTest() throws {
+    func shove(_ hand: String = "11111111", _ actor: String = "PlayerOne",
+               _ physical: Int = 12, _ suffix: String = "FIRST_PROOF") -> Event {
+        Event(frame:physical+2,hand:hand,kind:"action",basis:"inferred",
+            text:"\(actor) goes all-in (displayed wager 20 BB; exact contribution unverified).",
+            evidence:"ALL_IN_PHYSICAL_CERTIFIED; \(suffix); physical_overlay_frame=\(physical); actor=\(actor); original fingerprints: fixture")
+    }
+    let first = shove(), alternate = shove("11111111","PlayerOne",12,"SECOND_PROOF")
+    let same = certifiedAllInsWithoutRepeats([first,alternate],after:[])
+    try require(same.accepted == [first] && same.suppressed == [alternate],
+        "ALL_IN_SAME_TRANSACTION_DEDUP_FAILED")
+    let previous = certifiedAllInsWithoutRepeats([alternate],after:[first])
+    try require(previous.accepted.isEmpty && previous.suppressed == [alternate],
+        "ALL_IN_PRIOR_TRANSACTION_DEDUP_FAILED")
+    let separate = [shove("22222222"),shove("11111111","PlayerTwo"),
+                    shove("11111111","PlayerOne",13)]
+    try require(certifiedAllInsWithoutRepeats(separate,after:[first]).accepted == separate,
+        "ALL_IN_DISTINCT_EXECUTIONS_COLLAPSED")
+    let unproved = Event(frame:14,hand:first.hand,kind:"action",basis:"inferred",
+        text:first.text,evidence:"unverified physical_overlay_frame=12")
+    try require(certifiedAllInsWithoutRepeats([unproved],after:[first]).accepted == [unproved],
+        "ALL_IN_UNCERTIFIED_TEXT_COLLAPSED")
+    func row(_ n: Int, _ label: String, _ hand: String = "11111111") -> LocalOCRFrame {
+        LocalOCRFrame(frame:n,sourceFingerprint:"sha256:fixture\(n)",
+            capture:LocalOCRCapture(elapsed_ms:0,lines:[
+                LocalOCRLine(text:"Current:\(hand)",confidence:1,x:0.10,y:0.94),
+                LocalOCRLine(text:label,confidence:1,x:0.82,y:label == "KO WIN" ? 0.414 : 0.43),
+                LocalOCRLine(text:"10 BB",confidence:1,x:0.82,y:0.39)
+            ],error:nil))
+    }
+    let rows = [row(1,"PlayerOne"),row(2,"PlayerOne"),row(3,"KO WIN")]
+    let raw = localOverlayTransitions(rows[1],rows[2])
+    try require(raw.count == 1 && raw[0].label == "WINNER","KO_WIN_SIGNAL_MISSING")
+    let owned = withRetainedWinnerSeat(raw[0],history:rows)
+    try require(owned.retained_seat_name == "PlayerOne" && supportedLocalWinner(owned,rows),
+        "KO_WIN_NAMEPLATE_CONTINUITY_FAILED")
+    let result = Event(frame:3,hand:"11111111",kind:"result",basis:"observed",
+        text:"PlayerOne WINNER overlay observed (payout unverified).",
+        evidence:"\(localWinnerEvidenceLabel(owned,rows)) label, prior same-hand nameplates")
+    try require(!hasUnverifiedPayoutClaim(result),"KO_WIN_RESULT_VALIDATOR_REJECTED")
+    try require(localOverlayTransitions(rows[2],row(4,"KO WIN")).isEmpty,
+        "PERSISTENT_KO_WIN_REPEATED")
+    try require(["KNOCKOUT","CO WIl","KO","WIN"].allSatisfy {
+        localKOWinnerSignals([LocalOCRLine(text:$0,confidence:1,x:0.82,y:0.414)]).isEmpty
+    },"PARTIAL_KO_OR_KNOCKOUT_ACCEPTED")
+    let crossed = [rows[0],rows[1],row(3,"KO WIN","22222222")]
+    try require(localOverlayTransitions(crossed[1],crossed[2]).isEmpty,
+        "KO_WIN_CROSSED_HAND_BOUNDARY")
+    try require(retainedKOWinnerName(raw[0],history:[rows[0],row(2,"OtherPlayer"),rows[2]]) == nil,
+        "KO_WIN_WITHOUT_STABLE_IDENTITY_ACCEPTED")
+}
+
 
 let instructions = """
 FULLSCREEN_EVIDENCE_RULES_V2
@@ -665,6 +849,9 @@ func withRetainedWinnerSeat(
     history: [LocalOCRFrame]
 ) -> LocalOverlayCandidate {
     guard c.label == "WINNER", let hand = c.hand else { return c }
+    if isLocalKOWinner(c,history) {
+        return withRetainedKOWinnerSeat(c,history:history)
+    }
 
     let forbidden = Set([
         "win","winer","winner","ker","ler","fold",
@@ -731,7 +918,7 @@ func currentLocalHand(_ capture: LocalOCRCapture) -> String? {
 // Track the first OCR signal at one physical seat, not each spelling change.
 // The result remains a physical candidate, never a certified payout.
 func localWinnerSignals(_ lines: [LocalOCRLine]) -> [LocalOCRLine] {
-    var signals = [LocalOCRLine]()
+    var signals = localKOWinnerSignals(lines)
     for line in lines {
         let text = line.text.trimmingCharacters(in: .whitespaces).uppercased()
         let fusedWinner = text.range(
@@ -983,11 +1170,14 @@ struct LocalActionCandidate: Codable, Equatable {
     let beforeFingerprint: String
     let currentFingerprint: String
     let sameFrameOrderUnknown: Bool
+    var identityEvidence: String? = nil
 }
 
 func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
                             _ after: LocalOCRFrame,
-                            history: [LocalOCRFrame] = []) -> [LocalActionCandidate] {
+                            history: [LocalOCRFrame] = [],
+                            physicalBoards: [LocalBoardObservation] = [],
+                            physicalCards: [FrameCardPairs] = []) -> [LocalActionCandidate] {
     guard older.frame + 1 == before.frame, before.frame + 1 == after.frame,
           older.capture.error == nil, before.capture.error == nil,
           after.capture.error == nil,
@@ -1081,6 +1271,75 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
         return nil
     }
 
+    // A forced-post label can expose the actual name for just one frame
+    // before CALL replaces it. Identity comes from that observed name, never
+    // from an older occupant or an expected actor. Independent, frame-owned
+    // card continuity corroborates this narrowly defined transition.
+    func physicalAnteCall(at overlay: LocalOCRLine,
+                          action: String) -> (String, Decimal, String)? {
+        guard action == "CALL", physicalBoards.count == 3,
+              physicalCards.count == 3 else { return nil }
+        let rows = [older,before,after]
+        let tolerance = Decimal(string:"0.01",locale:Locale(identifier:"en_US_POSIX"))!
+        guard Set(rows.map { $0.sourceFingerprint }).count == 3,
+              rows.indices.allSatisfy({ i in
+                  let row = rows[i], board = physicalBoards[i], cards = physicalCards[i]
+                  return row.capture.error == nil && currentLocalHand(row.capture) == hand &&
+                      board.frame == row.frame && cards.frame == row.frame &&
+                      board.hand == hand && cards.hand == hand &&
+                      board.sourceFingerprint == row.sourceFingerprint &&
+                      cards.sourceFingerprint == row.sourceFingerprint &&
+                      board.visibleBoardCount == 0 &&
+                      localWinnerSignals(row.capture.lines).isEmpty
+              }) else { return nil }
+
+        var plates = [LocalOCRLine]()
+        var amounts = [Decimal]()
+        var ownedPairs = [LocalCardPair]()
+        for i in rows.indices {
+            let row = rows[i]
+            let nearby = row.capture.lines.filter {
+                $0.confidence >= 0.8 && near($0,overlay,0.025,0.025)
+            }
+            guard nearby.count == 1, let plate = nearby.first,
+                  !noShowAtSeat(row.capture,plate),
+                  let amount = stack(row.capture.lines.filter { $0.confidence >= 0.8 },plate)
+            else { return nil }
+            let anchors = physicalSeatAnchors(row.capture)
+            let actorAnchors = anchors.filter { near($0.0,plate,0.018,0.018) }
+            let pairs = (physicalCards[i].pairs + (physicalCards[i].faceUpPairs ?? [])).filter {
+                physicalCardPairAt($0,name:plate)
+            }
+            guard actorAnchors.count == 1, actorAnchors[0].1 == amount,
+                  pairs.count == 1, let pair = pairs.first,
+                  anchors.filter({ physicalCardPairAt(pair,name:$0.0) }).count == 1
+            else { return nil }
+            if let initial = ownedPairs.first {
+                guard abs(initial.x-pair.x) < 0.018,
+                      abs(initial.y-pair.y) < 0.018 else { return nil }
+            }
+            plates.append(plate); amounts.append(amount); ownedPairs.append(pair)
+        }
+        let name = plates[1].text.trimmingCharacters(in:.whitespaces)
+        guard ["ANTE","ANTER"].contains(completedLabel(plates[0].text)),
+              playerName(name),
+              before.capture.lines.filter({
+                  $0.confidence >= 0.8 &&
+                  $0.text.trimmingCharacters(in:.whitespaces).lowercased() == name.lowercased()
+              }).count == 1,
+              completedLabel(plates[2].text) == "CALL",
+              abs(amounts[0]-amounts[1]) <= tolerance,
+              amounts[2] >= 0, amounts[2] < amounts[1]
+        else { return nil }
+        let proof = "ANTE_NAME_CALL_PHYSICAL_CONTINUITY; " +
+            "identity=SINGLE_OBSERVED_NAMEPLATE; name_frame=\(before.frame); " +
+            "physical_card_frames=\(rows.map { String($0.frame) }.joined(separator:",")); " +
+            "physical_fingerprints=\(rows.map { "\($0.frame):\($0.sourceFingerprint)" }.joined(separator:",")); " +
+            "stable_preaction_stack_tolerance_BB=0.01; same_hand_preflop; " +
+            "one_unshared_hole_card_pair_per_frame; no_expected_actor_or_inherited_name"
+        return (name,amounts[1],proof)
+    }
+
     var proposed = [LocalActionCandidate]()
     for overlay in after.capture.lines {
         let rawAction = overlay.text.trimmingCharacters(in: .whitespaces).uppercased()
@@ -1104,11 +1363,16 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
             return (player, amount)
         }
 
+        var identityEvidence: String?
         var retainedPlate: LocalOCRLine?
         if possible.isEmpty, let player = retainedPlayer(at: overlay),
            let amount = stack(before.capture.lines, overlay) {
             possible = [(player, amount)]
             retainedPlate = overlay
+        }
+        if possible.isEmpty, let physical = physicalAnteCall(at:overlay,action:action) {
+            possible = [(physical.0,physical.1)]
+            identityEvidence = physical.2
         }
         guard possible.count == 1 else { continue }
         let (player, prior) = possible[0]
@@ -1138,7 +1402,8 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
             x: overlay.x, y: overlay.y,
             beforeFingerprint: before.sourceFingerprint,
             currentFingerprint: after.sourceFingerprint,
-            sameFrameOrderUnknown: false))
+            sameFrameOrderUnknown: false,
+            identityEvidence: identityEvidence))
     }
 
     if proposed.count <= 1 { return proposed }
@@ -1153,7 +1418,8 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
             labelConfidence: c.labelConfidence, x: c.x, y: c.y,
             beforeFingerprint: c.beforeFingerprint,
             currentFingerprint: c.currentFingerprint,
-            sameFrameOrderUnknown: true)
+            sameFrameOrderUnknown: true,
+            identityEvidence: c.identityEvidence)
     }
 }
 
@@ -2388,7 +2654,7 @@ func verifiedRiverAllIns(
     boards:[LocalBoardObservation], cards:[FrameCardPairs],
     frames:[Frame], named:[String:NamedCardPresence],
     blinds:[String:HandPhysicalBlinds],visuals:[String:OriginalVisualButton],
-    committed:[Event],root:URL
+    committed:[Event],root:URL,memberships:[PhysicalSeatMembership]
 ) -> [Event] {
     guard ocr.count==boards.count && boards.count==cards.count &&
           cards.count==frames.count else{return []}
@@ -2409,7 +2675,8 @@ func verifiedRiverAllIns(
               let order=handSeatOrder(blind,
                 prior:ocr[blind.firstFrame-1],now:ocr[blind.confirmedFrame-1],
                 priorBoard:boards[blind.firstFrame-1],nowBoard:boards[blind.confirmedFrame-1],
-                priorCards:cards[blind.firstFrame-1],nowCards:cards[blind.confirmedFrame-1]),
+                priorCards:cards[blind.firstFrame-1],nowCards:cards[blind.confirmedFrame-1],
+                memberships:memberships),
               order.buttonPlayerInferred==visual.buttonPlayer,
               order.seats.filter({$0.player==c.player}).count==1,
               !committed.contains(where:{$0.hand==hand && $0.kind=="action" &&
@@ -2868,6 +3135,10 @@ func supportedLocalWinner(_ c: LocalOverlayCandidate,
               currentLocalHand(ocr[n-1].capture)==hand
           }) else { return false }
 
+    if isLocalKOWinner(c,ocr) {
+        return retainedKOWinnerName(c,history:Array(ocr.prefix(f))) == name
+    }
+
     return localWinnerSignals(ocr[f-1].capture.lines).contains { signal in
         abs(signal.x-c.x)<0.045 && abs(signal.y-c.y)<0.04
     }
@@ -2943,6 +3214,552 @@ func winnerPrecludesNewStreet(
         c.hand == street.hand &&
         c.frame < street.confirmedFrame &&
         supportedLocalWinner(c, ocr)
+    }
+}
+
+// Each actor is checked against its own original before/after images.
+// Unknown order within a capture interval never erases an executed action.
+func independentFrameGroupActions(
+    actions: [LocalActionCandidate], ocr: [LocalOCRFrame],
+    boards: [LocalBoardObservation], cards: [FrameCardPairs],
+    frames: [Frame], committed: [Event], root: URL,
+    firstConfirmation: Int, lastConfirmation: Int
+) -> [Event] {
+    guard ocr.count == boards.count, boards.count == cards.count,
+          cards.count == frames.count, firstConfirmation <= lastConfirmation,
+          lastConfirmation <= frames.count else { return [] }
+    let locale = Locale(identifier:"en_US_POSIX")
+    let tolerance = Decimal(string:"0.01",locale:locale)!
+    func number(_ s: String) -> Decimal? { Decimal(string:s,locale:locale) }
+    func distance(_ a: Decimal, _ b: Decimal) -> Decimal { a >= b ? a-b : b-a }
+    func normalized(_ s: String) -> String {
+        let text = s.trimmingCharacters(in:.whitespaces).uppercased()
+        if text == "FOLDR" { return "FOLD" }
+        if text == "RAISER" { return "RAISE" }
+        return text
+    }
+    func numeric(_ s: String, total: Bool = false) -> Decimal? {
+        let pattern = total ? #"^Total\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*BB\b"# :
+            #"^([0-9]+(?:\.[0-9]+)?)\s*BB$"#
+        let text = s.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern:pattern,options:[.caseInsensitive]),
+              let match = regex.firstMatch(in:text,range:NSRange(text.startIndex...,in:text)),
+              let range = Range(match.range(at:1),in:text) else { return nil }
+        return number(String(text[range]))
+    }
+    func total(_ n: Int) -> Decimal? {
+        let values = ocr[n-1].capture.lines.filter { $0.confidence >= 0.8 }
+            .compactMap { numeric($0.text,total:true) }
+        return values.count == 1 ? values[0] : nil
+    }
+    var checkedImages = Set<Int>()
+    func original(_ n: Int) -> Bool {
+        if checkedImages.contains(n) { return true }
+        guard n >= 1, n <= frames.count, frames[n-1].id == n,
+              frames[n-1].file == String(format:"frames/%06d.jpg",n),
+              let data = try? Data(contentsOf:root.appendingPathComponent(frames[n-1].file)),
+              frameFingerprint(data) == ocr[n-1].sourceFingerprint else { return false }
+        checkedImages.insert(n)
+        return true
+    }
+    var output = [Event]()
+    for c in actions where c.sameFrameOrderUnknown && c.labelConfidence >= 0.8 {
+        let f = c.frame, confirmed = f+2
+        guard confirmed >= firstConfirmation, confirmed <= lastConfirmation,
+              f >= 3, c.beforeFrame == f-1,
+              plausibleACRPlayerName(c.player),
+              ["FOLD","CHECK","CALL","BET","RAISE","ALL-IN"].contains(c.overlay),
+              let before = number(c.beforeStackBB), let afterText = c.afterStackBB,
+              let after = number(afterText), before > 0, after >= 0,
+              c.beforeFingerprint == ocr[f-2].sourceFingerprint,
+              c.currentFingerprint == ocr[f-1].sourceFingerprint else { continue }
+        // Older proof routes keep their evidence and transaction timing.
+        let text = c.overlay == "ALL-IN" ? "\(c.player) goes all-in" : localSemanticText(c)
+        if committed.contains(where:{ event in
+            guard event.hand == c.hand, event.kind == "action" else { return false }
+            if c.overlay == "FOLD", event.text == text { return true }
+            return event.frame >= f && event.frame <= confirmed &&
+                (c.overlay == "ALL-IN" ? event.text.hasPrefix(text) : event.text == text)
+        }) { continue }
+        if committed.contains(where:{ $0.hand == c.hand && $0.kind == "action" &&
+            $0.text == "\(c.player) folds." }) { continue }
+        let ids = Array((f-2)...confirmed)
+        let street = boards[f-1].visibleBoardCount
+        guard ids.allSatisfy({ n in
+            let o = ocr[n-1], b = boards[n-1], p = cards[n-1]
+            return o.frame == n && o.capture.error == nil &&
+                currentLocalHand(o.capture) == c.hand && b.frame == n && p.frame == n &&
+                b.hand == c.hand && p.hand == c.hand && b.visibleBoardCount == street &&
+                b.sourceFingerprint == o.sourceFingerprint &&
+                p.sourceFingerprint == o.sourceFingerprint && original(n)
+        }), Set(ids.map { ocr[$0-1].sourceFingerprint }).count >= 3,
+        !ids.contains(where:{ !localWinnerSignals(ocr[$0-1].capture.lines).isEmpty })
+        else { continue }
+        let plate = LocalOCRLine(text:c.player,confidence:1,x:c.x,y:c.y)
+        func near(_ l: LocalOCRLine) -> Bool {
+            abs(l.x-c.x) < 0.030 && abs(l.y-c.y) < 0.024
+        }
+        func label(_ n: Int, _ value: String) -> Bool {
+            ocr[n-1].capture.lines.filter {
+                $0.confidence >= 0.8 && near($0) && normalized($0.text) == value
+            }.count == 1
+        }
+        func stack(_ n: Int) -> Decimal? {
+            let values = ocr[n-1].capture.lines.filter {
+                $0.confidence >= 0.8 && abs($0.x-c.x) < 0.028 &&
+                c.y-$0.y > 0.025 && c.y-$0.y < 0.065
+            }.compactMap { numeric($0.text) }
+            return values.count == 1 ? values[0] : nil
+        }
+        func pairCount(_ n: Int) -> Int {
+            (cards[n-1].pairs + (cards[n-1].faceUpPairs ?? [])).filter {
+                physicalCardPairAt($0,name:plate)
+            }.count
+        }
+        guard [f-2,f-1].allSatisfy({ n in
+            label(n,c.player.uppercased()) && pairCount(n) == 1 &&
+                stack(n).map { distance($0,before) <= tolerance } == true &&
+                !label(n,c.overlay)
+        }), [f,f+1].allSatisfy({ label($0,c.overlay) }),
+        (f...confirmed).allSatisfy({ n in
+            stack(n).map { distance($0,after) <= tolerance } == true &&
+                !noShowAtSeat(ocr[n-1].capture,plate)
+        }) else { continue }
+
+        if c.overlay == "FOLD" {
+            guard distance(before,after) <= tolerance,
+                  pairCount(f+1) == 0, pairCount(confirmed) == 0,
+                  !heroCanStillAct(ocr[confirmed-1].capture,seat:plate),
+                  // Whole-table cleanup cannot satisfy a retained opponent.
+                  (cards[confirmed-1].pairs + (cards[confirmed-1].faceUpPairs ?? [])).contains(where:{ p in
+                      !physicalCardPairAt(p,name:plate) &&
+                      (cards[f-2].pairs + (cards[f-2].faceUpPairs ?? [])).contains {
+                          abs($0.x-p.x) < 0.018 && abs($0.y-p.y) < 0.018
+                      }
+                  }) else { continue }
+        } else {
+            guard ids.allSatisfy({ pairCount($0) == 1 }) else { continue }
+            if c.overlay == "CHECK" {
+                guard distance(before,after) <= tolerance else { continue }
+            } else {
+                guard after < before else { continue }
+                if c.overlay == "ALL-IN", after != 0 { continue }
+            }
+        }
+
+        let debit = before-after
+        var amountProof = "amount_verification=UNKNOWN; "
+        if ["CALL","BET","RAISE","ALL-IN"].contains(c.overlay) {
+            // Quantities have separate evidence from action execution.
+            // Match the displayed street total after subtracting an observed
+            // prior street wager (including a posted blind).
+            let wagers = ocr[f-1].capture.lines.compactMap { line -> (LocalOCRLine,Decimal,Decimal)? in
+                guard line.confidence >= 0.8, let value = numeric(line.text), value > 0 else { return nil }
+                let dx = line.x-c.x, dy = line.y-c.y
+                let d = (dx*dx+dy*dy).squareRoot()
+                guard d >= 0.075, d <= 0.20 else { return nil }
+                func at(_ n: Int) -> [Decimal] {
+                    ocr[n-1].capture.lines.filter {
+                        $0.confidence >= 0.8 && abs($0.x-line.x) < 0.025 &&
+                        abs($0.y-line.y) < 0.025
+                    }.compactMap { numeric($0.text) }
+                }
+                let old = at(f-1), older = at(f-2)
+                guard old.count <= 1, older == old,
+                      [f+1,confirmed].allSatisfy({ at($0) == [value] }) else { return nil }
+                let prior = old.first ?? 0
+                guard c.overlay != "BET" || prior == 0,
+                      roundedCallDebitMatches(matched:value,prior:prior,debit:debit)
+                else { return nil }
+                return (line,value,prior)
+            }
+            let money = actions.filter { $0.hand == c.hand && $0.frame == f &&
+                ["CALL","BET","RAISE","ALL-IN"].contains($0.overlay) }
+            let deltas = money.compactMap { item -> Decimal? in
+                guard let b = number(item.beforeStackBB), let raw = item.afterStackBB,
+                      let a = number(raw), b > a, a >= 0 else { return nil }
+                return b-a
+            }
+            if wagers.count == 1, deltas.count == money.count,
+               Set(money.map { $0.player.lowercased() }).count == money.count,
+               let old = total(f-1), let new = total(f),
+               total(f-2) == old, total(f+1) == new, total(confirmed) == new,
+               distance(new-old,deltas.reduce(Decimal(0), +)) <= tolerance {
+                let wager = wagers[0]
+                amountProof = "displayed_street_wager=\(wager.1) BB; " +
+                    "new_stack_debit=\(debit) BB; prior_street_wager=\(wager.2) BB; " +
+                    "group_running_Total_increase=\(new-old) BB; " +
+                    "normal_rounding_tolerance=0.01 BB; exact_chips_UNKNOWN; "
+            }
+        }
+        let prefix = c.overlay == "ALL-IN" ? "ALL_IN_PHYSICAL_CERTIFIED; " :
+            "PHYSICAL_ACTION_BATCH_CERTIFIED; "
+        let actionText = c.overlay == "ALL-IN" ?
+            "\(c.player) goes all-in (amount unverified)." : localSemanticText(c)
+        let proof = prefix + "INDEPENDENT_FRAME_GROUP; actor=\(c.player); action=\(c.overlay); " +
+            "physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
+            "within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
+            "new_completed_overlay_and_own_stack_and_cards_checked; " +
+            "observed_stack=\(before)->\(after) BB; " + amountProof +
+            "original fingerprints: " + ids.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
+        // Keep the canonical action text unchanged; a read-only projection
+        // displays the separately checked quantities from this proof.
+        output.append(Event(frame:confirmed,hand:c.hand,kind:"action",basis:"inferred",
+            text:actionText,evidence:proof))
+    }
+    return output.sorted {
+        $0.frame == $1.frame ? $0.text < $1.text : $0.frame < $1.frame
+    }
+}
+
+func independentFrameGroupNote(_ event: Event) -> String {
+    guard event.evidence.contains("INDEPENDENT_FRAME_GROUP;") else { return "" }
+    func field(_ name: String) -> String? {
+        guard let range = event.evidence.range(of:name+"=") else { return nil }
+        return String(event.evidence[range.upperBound...].prefix(while:{ $0 != ";" }))
+    }
+    var note = " [execution confirmed; within-frame order UNKNOWN"
+    if let wager = field("displayed_street_wager"), let debit = field("new_stack_debit"),
+       let prior = field("prior_street_wager") {
+        note += "; displayed street wager \(wager); new stack debit \(debit); " +
+            "prior street wager \(prior); normal rounding tolerance 0.01 BB"
+    }
+    return note + "]"
+}
+
+// Additive physical-seat evidence. All OCR/card observations are whole-frame.
+// There is deliberately no next-actor, blind-ring or expected-player input.
+// A physical seat and an exposed player name are separate facts.
+import Foundation
+
+struct PhysicalSeatMembership: Codable, Equatable {
+    let hand: String
+    let physicalSeatID: String
+    let x: Double
+    let y: Double
+    let firstObservedFrame: Int
+    var lastObservedFrame: Int
+    var firstCardFrame: Int?
+    var lastCardFrame: Int?
+    var dealtIn: Bool
+    var player: String?
+    var nameSourceFrames: [Int]
+    var membershipBasis: String
+    var foldActionFrame: Int?
+}
+
+struct PhysicalSeatEvidenceResult {
+    let seats: [PhysicalSeatMembership]
+    let folds: [Event]
+}
+
+private struct PhysicalSeatSample {
+    let frame: Int
+    let label: LocalOCRLine
+    let normalizedLabel: String
+    let stack: Decimal
+    let pairCount: Int
+    let preflop: Bool
+}
+
+private struct PhysicalSeatPendingFold {
+    let firstMissing: Int
+    let actionFrame: Int
+    let confirmationFrame: Int
+    let execution: String
+}
+
+private struct PhysicalSeatTrack {
+    var membership: PhysicalSeatMembership
+    var samples: [Int:PhysicalSeatSample] = [:]
+    var pending: PhysicalSeatPendingFold?
+    var emitted = false
+    var retired = false
+    var hasPriorCardLoss = false
+    var hasFoldOrResult = false
+}
+
+private func physicalSeatLabel(_ text: String) -> String {
+    text.uppercased().replacingOccurrences(of:" ",with:"")
+        .replacingOccurrences(of:"-",with:"")
+        .replacingOccurrences(of:"'",with:"")
+        .replacingOccurrences(of:"’",with:"")
+}
+
+private func physicalSeatNumber(_ text: String) -> Decimal? {
+    let value = text.trimmingCharacters(in:.whitespaces)
+    guard value.range(of:#"^[0-9]{1,5}(\.[0-9]{1,3})?\s*BB$"#,
+                      options:[.regularExpression,.caseInsensitive]) != nil
+    else { return nil }
+    return Decimal(string:String(value.dropLast(2)).trimmingCharacters(in:.whitespaces),
+                   locale:Locale(identifier:"en_US_POSIX"))
+}
+
+private func physicalSeatAnchors(_ capture: LocalOCRCapture) -> [(LocalOCRLine,Decimal)] {
+    let statuses:Set<String> = ["SITTINGOUT","ANTE","ANTER","POSTSB","POSTBB",
+        "FOLD","FOLDR","CALL","CHECK","RAISE","RAISER","BET","ALLIN",
+        "DONTSHOW","WINNER","WINER"]
+    var result = [(LocalOCRLine,Decimal)]()
+    for label in capture.lines where label.confidence >= 0.8 {
+        guard plausibleACRPlayerName(label.text) || statuses.contains(physicalSeatLabel(label.text))
+        else { continue }
+        let stacks = capture.lines.compactMap { line -> Decimal? in
+            guard line.confidence >= 0.8, abs(line.x-label.x) < 0.028,
+                  label.y-line.y > 0.025, label.y-line.y < 0.058
+            else { return nil }
+            return physicalSeatNumber(line.text)
+        }
+        guard stacks.count == 1,
+              !result.contains(where:{ abs($0.0.x-label.x) < 0.018 && abs($0.0.y-label.y) < 0.018 })
+        else { continue }
+        result.append((label,stacks[0]))
+    }
+    return result.sorted { $0.0.y == $1.0.y ? $0.0.x < $1.0.x : $0.0.y > $1.0.y }
+}
+
+func physicalSeatEvidence(
+    ocr: [LocalOCRFrame],
+    board: [LocalBoardObservation],
+    cards: [FrameCardPairs]
+) -> PhysicalSeatEvidenceResult {
+    guard ocr.count == board.count, board.count == cards.count else {
+        return PhysicalSeatEvidenceResult(seats:[],folds:[])
+    }
+    let tolerance = Decimal(string:"0.01")!
+    var tracks = [PhysicalSeatTrack]()
+    var result = [Event]()
+    var segmentHand: String?
+    var segmentStart = 0
+    var freshHand = false
+    var dealOpen = false
+
+    func owned(_ index: Int, _ hand: String, preflop: Bool = true) -> Bool {
+        guard index >= 0, index < ocr.count else { return false }
+        let a = ocr[index], b = board[index], c = cards[index]
+        return a.frame == index+1 && b.frame == a.frame && c.frame == a.frame &&
+            a.capture.error == nil && currentLocalHand(a.capture) == hand &&
+            b.hand == hand && c.hand == hand &&
+            a.sourceFingerprint == b.sourceFingerprint && a.sourceFingerprint == c.sourceFingerprint &&
+            (!preflop || b.visibleBoardCount == 0)
+    }
+    func pairs(_ index: Int, _ anchor: LocalOCRLine) -> Int {
+        (cards[index].pairs + (cards[index].faceUpPairs ?? [])).filter {
+            physicalCardPairAt($0,name:anchor)
+        }.count
+    }
+    func winner(_ index: Int) -> Bool {
+        !localWinnerSignals(ocr[index].capture.lines).isEmpty
+    }
+    func knownName(_ track: PhysicalSeatTrack, through: Int) -> String? {
+        guard let name = track.membership.player,
+              let last = track.membership.nameSourceFrames.last, last <= through else { return nil }
+        return name
+    }
+
+    for index in ocr.indices {
+        let f = index+1
+        guard let hand = currentLocalHand(ocr[index].capture), owned(index,hand,preflop:false) else {
+            // Missing ownership breaks every pending proof; no interpolation.
+            for t in tracks.indices { tracks[t].pending = nil }
+            continue
+        }
+        if hand != segmentHand {
+            freshHand = index > 0 && currentLocalHand(ocr[index-1].capture) != nil &&
+                currentLocalHand(ocr[index-1].capture) != hand
+            segmentHand = hand; segmentStart = index
+            dealOpen = freshHand || index == 0
+        }
+        let preflop = board[index].visibleBoardCount == 0
+        if !preflop || winner(index) { dealOpen = false }
+        let anchors = physicalSeatAnchors(ocr[index].capture)
+        var touched = Set<Int>()
+        var anyCardLoss = false
+        for (anchor,stack) in anchors {
+            let count = pairs(index,anchor)
+            let normalized = physicalSeatLabel(anchor.text)
+            let candidates = tracks.indices.filter {
+                !tracks[$0].retired && tracks[$0].membership.hand == hand &&
+                abs(tracks[$0].membership.x-anchor.x) < 0.030 &&
+                abs(tracks[$0].membership.y-anchor.y) < 0.025
+            }
+            guard candidates.count <= 1 else { continue }
+            var target = candidates.first
+            if let t = target, let old = tracks[t].samples[f-1], count == 0,
+               plausibleACRPlayerName(anchor.text), old.pairCount == 0 {
+                let oldName = tracks[t].membership.player
+                let changedNamedOccupant = oldName != nil && oldName != anchor.text
+                let changedUnknownOccupant = oldName == nil && tracks[t].membership.foldActionFrame != nil &&
+                    abs(stack-old.stack) > tolerance
+                if changedNamedOccupant || changedUnknownOccupant {
+                    // A later, cardless replacement is a new occupied seat episode.
+                    // Never transfer the prior occupant's dealt-in membership.
+                    tracks[t].retired = true; tracks[t].pending = nil; target = nil
+                }
+            }
+            if target == nil {
+                let base = String(format:"SEAT_%04d_%04d",Int((anchor.x*10000).rounded()),Int((anchor.y*10000).rounded()))
+                let generation = tracks.filter {
+                    $0.membership.hand == hand &&
+                    abs($0.membership.x-anchor.x) < 0.030 && abs($0.membership.y-anchor.y) < 0.025
+                }.count
+                let id = generation == 0 ? base : base + "_G" + String(generation+1)
+                tracks.append(PhysicalSeatTrack(membership:PhysicalSeatMembership(
+                    hand:hand,physicalSeatID:id,x:anchor.x,y:anchor.y,
+                    firstObservedFrame:f,lastObservedFrame:f,firstCardFrame:nil,lastCardFrame:nil,
+                    dealtIn:false,player:nil,nameSourceFrames:[],membershipBasis:"OCCUPIED_ONLY_NO_DEAL_PROOF",foldActionFrame:nil)))
+                target = tracks.count-1
+            }
+            let t = target!
+            guard touched.insert(t).inserted else { continue }
+            let sample = PhysicalSeatSample(frame:f,label:anchor,normalizedLabel:normalized,
+                stack:stack,pairCount:count,preflop:preflop)
+            let prior = tracks[t].samples[f-1]
+            tracks[t].samples[f] = sample
+            tracks[t].membership.lastObservedFrame = f
+            if ["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(normalized) {
+                tracks[t].hasFoldOrResult = true
+            }
+            if plausibleACRPlayerName(anchor.text), let prior = prior,
+               prior.label.text == anchor.text, abs(prior.stack-stack) <= tolerance,
+               tracks[t].membership.player == nil {
+                tracks[t].membership.player = anchor.text
+                tracks[t].membership.nameSourceFrames = [f-1,f]
+            }
+            if count == 1 && preflop {
+                let captureBaseline = segmentStart == 0 && index <= 1
+                let observedFreshDeal = freshHand && dealOpen
+                // Recognition may begin after betting has started. Two stable
+                // actual card frames establish membership independently of turns.
+                // Never admit a cardless arrival or folded-card reappearance.
+                let laterPhysicalRecognition = !tracks[t].hasPriorCardLoss && !tracks[t].hasFoldOrResult &&
+                    prior?.pairCount == 1 && prior?.preflop == true &&
+                    owned(index-1,hand) &&
+                    prior.map { abs($0.stack-stack) <= tolerance } == true
+                if !tracks[t].membership.dealtIn && (captureBaseline || observedFreshDeal || laterPhysicalRecognition) {
+                    tracks[t].membership.dealtIn = true
+                    tracks[t].membership.firstCardFrame = (!captureBaseline && !observedFreshDeal) ? f-1 : f
+                    tracks[t].membership.membershipBasis = captureBaseline
+                        ? "CAPTURE_START_PHYSICAL_HOLE_CARDS"
+                        : (observedFreshDeal ? "SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS"
+                            : "LATER_RECOGNIZED_SAME_HAND_PHYSICAL_HOLE_CARDS")
+                }
+                if tracks[t].membership.dealtIn { tracks[t].membership.lastCardFrame = f }
+                // A returning card pair before confirmation is an occlusion, not a fold.
+                tracks[t].pending = nil
+            }
+            guard let prior = prior, prior.pairCount == 1, count == 0 else { continue }
+            anyCardLoss = true
+            tracks[t].hasPriorCardLoss = true
+            guard tracks[t].membership.dealtIn, preflop, prior.preflop,
+                  !tracks[t].emitted, prior.stack > 0, stack > 0,
+                  abs(prior.stack-stack) <= tolerance,
+                  !noShowAtSeat(ocr[index].capture,anchor), !winner(index)
+            else { continue }
+            let persistentSitout = prior.normalizedLabel == "SITTINGOUT" && normalized == "SITTINGOUT"
+            let explicitFold = normalized == "FOLD" || normalized == "FOLDR" ||
+                prior.normalizedLabel == "FOLD" || prior.normalizedLabel == "FOLDR"
+            // Named ordinary overlays remain owned by existing semantic handlers.
+            // This path covers hidden-name/ANTE-obscured explicit execution.
+            let hiddenNameFold = explicitFold && knownName(tracks[t],through:f-1) == nil
+            guard persistentSitout || hiddenNameFold else { continue }
+            let priorWasFold = prior.normalizedLabel == "FOLD" || prior.normalizedLabel == "FOLDR"
+            tracks[t].pending = PhysicalSeatPendingFold(
+                firstMissing:f,actionFrame:priorWasFold ? f-1 : f,
+                confirmationFrame:persistentSitout ? f+1 : f+2,
+                execution:persistentSitout ? "PERSISTENT_SITTING_OUT_AND_PHYSICAL_CARD_LOSS" : "EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS")
+        }
+
+        for t in tracks.indices where tracks[t].membership.hand == hand && !tracks[t].retired {
+            guard let pending = tracks[t].pending, pending.confirmationFrame == f else { continue }
+            tracks[t].pending = nil
+            let start = pending.firstMissing-1
+            let ids = Array(start...f)
+            guard ids.allSatisfy({ owned($0-1,hand) && !winner($0-1) }),
+                  let present = tracks[t].samples[start], present.pairCount == 1,
+                  ids.allSatisfy({ tracks[t].samples[$0] != nil }),
+                  ((pending.firstMissing)...f).allSatisfy({ tracks[t].samples[$0]!.pairCount == 0 }),
+                  ids.allSatisfy({ !noShowAtSeat(ocr[$0-1].capture,tracks[t].samples[$0]!.label) }),
+                  let smallest = ids.map({tracks[t].samples[$0]!.stack}).min(),
+                  let largest = ids.map({tracks[t].samples[$0]!.stack}).max(),
+                  smallest > 0, largest-smallest <= tolerance,
+                  !ids.contains(where:{ ["CALL","BET","RAISE","RAISER","ALLIN","DONTSHOW","WINNER","WINER"].contains(tracks[t].samples[$0]!.normalizedLabel) })
+            else { continue }
+            if pending.execution.hasPrefix("PERSISTENT") {
+                guard ids.allSatisfy({ tracks[t].samples[$0]!.normalizedLabel == "SITTINGOUT" }),
+                      !heroCanStillAct(ocr[f-1].capture,seat:tracks[t].samples[f]!.label)
+                else { continue }
+            }
+            // An observed new deal permits one physical dealt-card frame.
+            // A capture-start baseline requires two consecutive presence frames.
+            if tracks[t].membership.membershipBasis != "SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS" {
+                guard let older = tracks[t].samples[start-1], older.pairCount == 1,
+                      owned(start-2,hand), abs(older.stack-present.stack) <= tolerance else { continue }
+            }
+            // Prove the hand is still actively displaying OTHER live cards.
+            // Other simultaneous folds are allowed; no global +/-1 card-count rule.
+            let continuing = tracks.indices.filter { other in
+                other != t && tracks[other].membership.hand == hand && tracks[other].membership.dealtIn &&
+                !tracks[other].emitted &&
+                !tracks[other].hasFoldOrResult &&
+                ids.allSatisfy { n in
+                    guard let value = tracks[other].samples[n] else { return false }
+                    // Retained cards remain live while their owner is already
+                    // all-in or sitting out. Neither status executes a fold.
+                    return value.pairCount == 1 && value.stack >= 0 &&
+                        !["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(value.normalizedLabel)
+                }
+            }
+            guard !continuing.isEmpty else { continue }
+            let name = knownName(tracks[t],through:f)
+            let actor = name ?? ("UNKNOWN_" + tracks[t].membership.physicalSeatID)
+            var proof = ids
+            if tracks[t].membership.membershipBasis != "SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS" { proof.insert(start-1,at:0) }
+            if let firstCard = tracks[t].membership.firstCardFrame { proof.append(firstCard) }
+            proof.append(contentsOf:tracks[t].membership.nameSourceFrames.filter{$0 <= f})
+            if freshHand { proof.append(segmentStart+1) }
+            proof = Array(Set(proof)).sorted()
+            guard proof.allSatisfy({ owned($0-1,hand) }) else { continue }
+            let fingerprintText = proof.map { "\($0):\(ocr[$0-1].sourceFingerprint)" }.joined(separator:",")
+            let identity = name == nil ? "NAME_UNRESOLVED" : "SAME_HAND_STABLE_NAMEPLATE"
+            result.append(Event(frame:f,hand:hand,kind:"action",basis:"inferred",
+                text:"\(actor) folds.",
+                evidence:"PHYSICAL_SEAT_FOLD_CERTIFIED; actor=\(actor); physical_seat_id=\(tracks[t].membership.physicalSeatID); " +
+                    "physical_action_frame=\(pending.actionFrame); first_missing_cards_frame=\(pending.firstMissing); confirmation_frame=\(f); " +
+                    "execution=\(pending.execution); identity=\(identity); within_frame_order=UNKNOWN; " +
+                    "membership=\(tracks[t].membership.membershipBasis); stable_stack_tolerance_BB=0.01; " +
+                    "other_live_physical_seats=\(continuing.count); original_frames=\(proof.map(String.init).joined(separator:",")); " +
+                    "original_fingerprints=\(fingerprintText)"))
+            tracks[t].membership.foldActionFrame = pending.actionFrame
+            tracks[t].emitted = true
+        }
+        let voluntary:Set<String> = ["FOLD","FOLDR","CALL","RAISE","RAISER","BET","CHECK","ALLIN"]
+        if anyCardLoss || anchors.contains(where:{voluntary.contains(physicalSeatLabel($0.0.text))}) { dealOpen = false }
+    }
+    return PhysicalSeatEvidenceResult(seats:tracks.map(\.membership),folds:result.sorted {
+        $0.frame == $1.frame ? $0.text < $1.text : $0.frame < $1.frame
+    })
+}
+
+func physicalSeatMembershipLines(_ seats:[PhysicalSeatMembership], hand:String) -> [String] {
+    let members = seats.filter{$0.hand == hand && $0.dealtIn}.sorted {
+        ($0.firstCardFrame ?? Int.max) == ($1.firstCardFrame ?? Int.max)
+            ? $0.physicalSeatID < $1.physicalSeatID
+            : ($0.firstCardFrame ?? Int.max) < ($1.firstCardFrame ?? Int.max)
+    }
+    guard !members.isEmpty else { return [] }
+    return ["PHYSICAL DEALT-IN MEMBERS: \(members.count); names are separate same-hand observations."] + members.map { member in
+        let identity: String
+        if let name = member.player {
+            let frames = member.nameSourceFrames.map(String.init).joined(separator:",")
+            if let folded = member.foldActionFrame, let named = member.nameSourceFrames.first, named > folded {
+                identity = "UNKNOWN_\(member.physicalSeatID); later same-seat nameplate \(name), frames \(frames); identity at deal unverified"
+            } else {
+                identity = "\(name); nameplate_frames=\(frames)"
+            }
+        } else { identity = "UNKNOWN_" + member.physicalSeatID }
+        return "DEALT-IN \(identity); physical_seat_id=\(member.physicalSeatID); " +
+            "first_cards_frame=\(member.firstCardFrame!); basis=\(member.membershipBasis)" +
+            (member.foldActionFrame.map{"; physical_fold_frame=\($0)"} ?? "")
     }
 }
 
@@ -3024,6 +3841,18 @@ actor Recorder {
     var namedCardEvidence = [String:NamedCardPresence]()
     var immediateFolds = [ImmediatePhysicalFold]()
     var physicalExaminedThrough = 0
+    var seatEvidenceScannedThrough = 0
+    var publishedSeatEvidenceThrough = -1
+    var publishedPhysicalMembership = [PhysicalSeatMembership]()
+    var independentSeatEvidence: PhysicalSeatEvidenceResult? = nil
+    func refreshIndependentSeatEvidence() {
+        let n = min(localOCR.count,localBoard.count,localCardBacks.count)
+        guard n > seatEvidenceScannedThrough else { return }
+        independentSeatEvidence = physicalSeatEvidence(
+            ocr:Array(localOCR.prefix(n)),board:Array(localBoard.prefix(n)),
+            cards:Array(localCardBacks.prefix(n)))
+        seatEvidenceScannedThrough = n
+    }
 
     func refreshBlindEvidence() {
         while blindEvidenceExaminedThrough < localOCR.count {
@@ -3352,6 +4181,22 @@ actor Recorder {
     var recorderWagerScannedThrough = 0
     var recorderWagerEvidence = [RecorderObservedWager]()
 
+    // Both live ingestion and restart build candidates only after all
+    // available modalities have been loaded. Each call sees causal OCR
+    // history and at most the matching three original physical observations.
+    func appendLocalActionTransitions(at frame: Int) {
+        guard let i = localOCR.firstIndex(where: { $0.frame == frame }), i >= 2
+        else { return }
+        let boards = frame >= 3 && localBoard.count >= frame
+            ? Array(localBoard[(frame-3)..<frame]) : []
+        let cards = frame >= 3 && localCardBacks.count >= frame
+            ? Array(localCardBacks[(frame-3)..<frame]) : []
+        localActions += localActionTransitions(
+            localOCR[i-2],localOCR[i-1],localOCR[i],
+            history:Array(localOCR.prefix(i)),
+            physicalBoards:boards,physicalCards:cards)
+    }
+
     var localOCRDirectory: URL { directory.appendingPathComponent("local_ocr") }
     func restoreLocalOCR() throws {
         let fm = FileManager.default
@@ -3374,11 +4219,6 @@ actor Recorder {
                 withRetainedWinnerSeat($0, history: localOCR + [item])
             }
             }
-            if localOCR.count >= 2 {
-                localActions += localActionTransitions(
-                    localOCR[localOCR.count-2],
-                    localOCR[localOCR.count-1], item, history: localOCR)
-            }
             localOCR.append(item)
         }
     }
@@ -3398,6 +4238,8 @@ actor Recorder {
         try restoreLocalOCR()
         try restoreLocalBoard()
         try restoreLocalCardBacks()
+        localActions.removeAll(keepingCapacity:true)
+        for row in localOCR { appendLocalActionTransitions(at:row.frame) }
         guard fm.fileExists(atPath: checkpointURL.path) else {
             // Old/partial runs are not automatically adopted as committed truth.
             if !frames.isEmpty || !((try? fm.contentsOfDirectory(
@@ -3719,6 +4561,7 @@ actor Recorder {
                 "Rabbit cards are not dealt streets; WINNER does not certify payout.",
                 "Missing actions, exact contributions and payouts remain UNKNOWN.", ""
             ]
+            lines += physicalSeatMembershipLines(publishedPhysicalMembership,hand:hand) + [""]
             let ordered = accepted.enumerated().sorted { x,y in
                 let a = evidenceBackedDisplayFrame(x.element)
                 let b = evidenceBackedDisplayFrame(y.element)
@@ -3741,7 +4584,7 @@ actor Recorder {
 
                 lines.append(
                     "\(timing) [\(e.kind)/\(e.basis)] " +
-                    "\(e.text)\(exactNote)\(roundedNote)\(physicalPreflopFoldOrderNote(e))"
+                    "\(e.text)\(exactNote)\(roundedNote)\(physicalPreflopFoldOrderNote(e))\(independentFrameGroupNote(e))"
                 )
                 lines.append("  evidence: \(e.evidence)")
             }
@@ -3757,6 +4600,88 @@ actor Recorder {
         refreshBlindEvidence()
         refreshPhysicalSeatEvidence()
         refreshRecorderWagerEvidence()
+        refreshIndependentSeatEvidence()
+        if publishedSeatEvidenceThrough != cursor {
+            publishedPhysicalMembership = physicalSeatEvidence(
+                ocr:Array(localOCR.prefix(cursor)),board:Array(localBoard.prefix(cursor)),
+                cards:Array(localCardBacks.prefix(cursor))).seats
+            try encoded(publishedPhysicalMembership).write(
+                to:directory.appendingPathComponent("observed_physical_dealt_seats.json"),options:.atomic)
+            publishedSeatEvidenceThrough = cursor
+        }
+        // Recorder-owned, checkpoint-bounded positional inference.
+        // The actual dealer-button icon is not yet image-confirmed.
+        let seatOrders = handPhysicalBlinds.values.compactMap {
+            p -> HandSeatOrder? in
+
+            guard p.firstFrame >= 1,
+                  p.confirmedFrame <= cursor,
+                  p.confirmedFrame <= localOCR.count,
+                  p.confirmedFrame <= localBoard.count,
+                  p.confirmedFrame <= localCardBacks.count
+            else { return nil }
+
+            let n = p.confirmedFrame
+
+            return handSeatOrder(
+                p,
+                prior:localOCR[n-2],
+                now:localOCR[n-1],
+                priorBoard:localBoard[n-2],
+                nowBoard:localBoard[n-1],
+                priorCards:localCardBacks[n-2],
+                nowCards:localCardBacks[n-1],
+                memberships:publishedPhysicalMembership
+            )
+        }.sorted {
+            $0.firstFrame < $1.firstFrame
+        }
+
+
+        // A newly recognized dealt member can invalidate an earlier incomplete ring.
+        let validOrderHands = Set(seatOrders.map { $0.hand })
+        verifiedVisualButtons = verifiedVisualButtons.filter { validOrderHands.contains($0.key) }
+        checkedVisualButtonHands.formIntersection(validOrderHands)
+
+        // Run original-image dealer verification once per hand.
+        // Do not publish a proof ahead of the durable cursor.
+        for order in seatOrders where order.confirmedFrame <= cursor {
+            guard checkedVisualButtonHands.insert(order.hand).inserted,
+                  let blind=handPhysicalBlinds[order.hand]
+            else {continue}
+
+            if let proof=visualButtonProof(
+                blind,order,
+                frames:frames,
+                root:directory,
+                through:cursor
+            ) {
+                verifiedVisualButtons[order.hand]=proof
+            }
+        }
+
+        let publishedSeatOrders=seatOrders.map {
+            order -> HandSeatOrder in
+
+            guard let visual=verifiedVisualButtons[order.hand],
+                  visual.confirmedFrame<=cursor,
+                  visual.buttonPlayer==order.buttonPlayerInferred
+            else {return order}
+
+            return HandSeatOrder(
+                hand:order.hand,
+                firstFrame:order.firstFrame,
+                confirmedFrame:order.confirmedFrame,
+                buttonPlayerInferred:order.buttonPlayerInferred,
+                buttonIconConfirmed:true,
+                basis:order.basis.replacingOccurrences(
+                    of:"DEALER_INFERRED_NOT_BUTTON_ICON_VERIFIED",
+                    with:"ORIGINAL_FRAME_DEALER_ICON_CONFIRMED"
+                ),
+                seats:order.seats
+            )
+        }
+
         let age = cursor > 0 ? Date().timeIntervalSince1970 - frames[cursor-1].captured : -1
         let stats = "captured=\(frames.count) analyzed=\(cursor) pending=\(frames.count-cursor) api_calls=\(calls) evidence_age_s=\(Int(max(-1, age))) hidden_table_frames=\(hiddenFrames.count)"
         let shownState = lastTableVisible == false
@@ -3810,10 +4735,12 @@ actor Recorder {
             var lines = [
                 "HAND \(hand) — COMMITTED HAND EVENTS (INCOMPLETE)"
             ]
+            lines += physicalSeatMembershipLines(publishedPhysicalMembership,hand:hand)
             let verifiedPositions=verifiedHandPositionLines(
                 hand:hand,through:cursor,blinds:handPhysicalBlinds,
                 visuals:verifiedVisualButtons,ocr:localOCR,
-                board:localBoard,cards:localCardBacks
+                board:localBoard,cards:localCardBacks,
+                memberships:publishedPhysicalMembership
             )
             if !verifiedPositions.isEmpty {
                 lines.append(contentsOf:verifiedPositions)
@@ -4084,73 +5011,6 @@ actor Recorder {
             options:.atomic
         )
 
-        // Recorder-owned, checkpoint-bounded positional inference.
-        // The actual dealer-button icon is not yet image-confirmed.
-        let seatOrders = handPhysicalBlinds.values.compactMap {
-            p -> HandSeatOrder? in
-
-            guard p.firstFrame >= 1,
-                  p.confirmedFrame <= cursor,
-                  p.confirmedFrame <= localOCR.count,
-                  p.confirmedFrame <= localBoard.count,
-                  p.confirmedFrame <= localCardBacks.count
-            else { return nil }
-
-            let n = p.confirmedFrame
-
-            return handSeatOrder(
-                p,
-                prior:localOCR[n-2],
-                now:localOCR[n-1],
-                priorBoard:localBoard[n-2],
-                nowBoard:localBoard[n-1],
-                priorCards:localCardBacks[n-2],
-                nowCards:localCardBacks[n-1]
-            )
-        }.sorted {
-            $0.firstFrame < $1.firstFrame
-        }
-
-
-        // Run original-image dealer verification once per hand.
-        // Do not publish a proof ahead of the durable cursor.
-        for order in seatOrders where order.confirmedFrame <= cursor {
-            guard checkedVisualButtonHands.insert(order.hand).inserted,
-                  let blind=handPhysicalBlinds[order.hand]
-            else {continue}
-
-            if let proof=visualButtonProof(
-                blind,order,
-                frames:frames,
-                root:directory,
-                through:cursor
-            ) {
-                verifiedVisualButtons[order.hand]=proof
-            }
-        }
-
-        let publishedSeatOrders=seatOrders.map {
-            order -> HandSeatOrder in
-
-            guard let visual=verifiedVisualButtons[order.hand],
-                  visual.confirmedFrame<=cursor,
-                  visual.buttonPlayer==order.buttonPlayerInferred
-            else {return order}
-
-            return HandSeatOrder(
-                hand:order.hand,
-                firstFrame:order.firstFrame,
-                confirmedFrame:order.confirmedFrame,
-                buttonPlayerInferred:order.buttonPlayerInferred,
-                buttonIconConfirmed:true,
-                basis:order.basis.replacingOccurrences(
-                    of:"DEALER_INFERRED_NOT_BUTTON_ICON_VERIFIED",
-                    with:"ORIGINAL_FRAME_DEALER_ICON_CONFIRMED"
-                ),
-                seats:order.seats
-            )
-        }
-
         try encoded(
             verifiedVisualButtons.values.filter {
                 $0.confirmedFrame<=cursor
@@ -4344,10 +5204,12 @@ actor Recorder {
             actions:localActions,ocr:localOCR,board:localBoard,
             cards:localCardBacks,buttons:blindPositions,committed:events
         ).filter { $0.frame >= first && $0.frame <= last }
+        refreshIndependentSeatEvidence()
         let riverAllIns = verifiedRiverAllIns(
             actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
             frames:frames,named:namedCardEvidence,blinds:handPhysicalBlinds,
-            visuals:verifiedVisualButtons,committed:events,root:directory
+            visuals:verifiedVisualButtons,committed:events,root:directory,
+            memberships:independentSeatEvidence?.seats ?? []
         ).filter {$0.frame >= first && $0.frame <= last}
         let fiveFrameAllIns = verifiedFiveFrameAllIns(
             actions:localActions,
@@ -4380,6 +5242,15 @@ actor Recorder {
             root:directory,firstConfirmation:first,lastConfirmation:last
         )
 
+        refreshIndependentSeatEvidence()
+        let physicalSeatFolds = (independentSeatEvidence?.folds ?? []).filter {
+            $0.frame >= first && $0.frame <= last
+        }
+        let frameGroupActions = independentFrameGroupActions(
+            actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
+            frames:frames,committed:events,root:directory,
+            firstConfirmation:first,lastConfirmation:last)
+
         let acceptedActions = observed.map { c in
             Event(
                 frame: c.frame,
@@ -4387,7 +5258,8 @@ actor Recorder {
                 kind: "action",
                 basis: "observed",
                 text: localSemanticText(c),
-                evidence: "\(c.player) \(c.overlay) completed label, three same-hand frames; stack \(c.beforeStackBB)->\(c.afterStackBB ?? "UNKNOWN") BB; exact contribution UNKNOWN; frames \(c.beforeFrame)->\(c.frame); before=\(c.beforeFingerprint) after=\(c.currentFingerprint)"
+                evidence: "\(c.player) \(c.overlay) completed label, three same-hand frames; stack \(c.beforeStackBB)->\(c.afterStackBB ?? "UNKNOWN") BB; exact contribution UNKNOWN; frames \(c.beforeFrame)->\(c.frame); before=\(c.beforeFingerprint) after=\(c.currentFingerprint)" +
+                    (c.identityEvidence.map { "; " + $0 } ?? "")
             )
         }
 
@@ -4406,7 +5278,7 @@ actor Recorder {
                 frame: c.frame, hand: c.hand!, kind: "result",
                 basis: "observed",
                 text: "\(c.retained_seat_name!) WINNER overlay observed (payout unverified).",
-                evidence: "WINNER label, prior same-hand nameplates, frames \(c.previous_frame)->\(c.frame), before=\(c.previous_fingerprint) after=\(c.current_fingerprint); pot settlement and hand completion NOT proven"
+                evidence: "\(localWinnerEvidenceLabel(c,localOCR)) label, prior same-hand nameplates, frames \(c.previous_frame)->\(c.frame), before=\(c.previous_fingerprint) after=\(c.current_fingerprint); pot settlement and hand completion NOT proven"
             )
         }
 
@@ -4434,7 +5306,7 @@ actor Recorder {
                 )
             }
 
-        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds).sorted { a,b in
+        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds).sorted { a,b in
             if a.frame != b.frame { return a.frame < b.frame }
             if a.kind == "action" && b.kind == "action" &&
                 a.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") &&
@@ -4526,11 +5398,6 @@ actor Recorder {
             if let preceding = localOCR.last { localCandidates += localOverlayTransitions(preceding, item).map {
                 withRetainedWinnerSeat($0, history: localOCR + [item])
             } }
-            if localOCR.count >= 2 {
-                localActions += localActionTransitions(
-                    localOCR[localOCR.count-2],
-                    localOCR[localOCR.count-1], item, history: localOCR)
-            }
             localOCR.append(item)
 
             if let pairs = cardBackPairs {
@@ -4574,6 +5441,7 @@ actor Recorder {
                 )
                 localBoard.append(observation)
             }
+            appendLocalActionTransitions(at:id)
         }
         if localSemanticOnly {
             let fresh = localActions.filter {
@@ -4621,10 +5489,12 @@ actor Recorder {
                 actions:localActions,ocr:localOCR,board:localBoard,
                 cards:localCardBacks,buttons:blindPositions,committed:events
             ).contains { $0.frame == id }
+            refreshIndependentSeatEvidence()
             let freshRiverAllIn = verifiedRiverAllIns(
                 actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
                 frames:frames,named:namedCardEvidence,blinds:handPhysicalBlinds,
-                visuals:verifiedVisualButtons,committed:events,root:directory
+                visuals:verifiedVisualButtons,committed:events,root:directory,
+                memberships:independentSeatEvidence?.seats ?? []
             ).contains {$0.frame == id}
             let freshFiveFrameAllIn = localActions.contains {
                 $0.frame == id-2 &&
@@ -4660,6 +5530,15 @@ actor Recorder {
                 root:directory,firstConfirmation:id,lastConfirmation:id
             ).contains { $0.frame == id }
 
+            refreshIndependentSeatEvidence()
+            let freshSeatFold = (independentSeatEvidence?.folds ?? []).contains { $0.frame == id }
+            let freshFrameGroup = localActions.contains {
+                $0.frame == id-2 && $0.sameFrameOrderUnknown
+            } && independentFrameGroupActions(
+                actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
+                frames:frames,committed:events,root:directory,
+                firstConfirmation:id,lastConfirmation:id).contains { $0.frame == id }
+
             let freshEpisode = !unorderedActionEpisodes(localActions.filter { $0.frame == id }).isEmpty
             let recentRapidPair = localActions.contains { c in
                 c.frame == id-1 &&
@@ -4684,7 +5563,7 @@ actor Recorder {
                 !winnerPrecludesNewStreet(
                     $0,candidates:localCandidates,ocr:localOCR)
             }
-            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold {
+            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold || freshSeatFold || freshFrameGroup {
                 try commitLocalOCRThrough(id)
             } else {
                 try publish()
@@ -4776,8 +5655,14 @@ actor Recorder {
         let checked = foldEpisodesWithoutRepeats(
             proposedChanges, after: events
         )
-        let changes = checked.accepted
+        let allInChecked = certifiedAllInsWithoutRepeats(
+            checked.accepted, after: events
+        )
+        let changes = allInChecked.accepted
         let duplicateFolds = checked.suppressed
+        receipt["same_physical_all_in_claims_suppressed"] = allInChecked.suppressed.count
+        receipt["suppressed_physical_all_in_claims"] =
+            try JSONSerialization.jsonObject(with:encoded(allInChecked.suppressed))
         receipt["same_hand_duplicate_fold_claims_suppressed"] =
             duplicateFolds.count
         let first = cursor == 0
@@ -5817,13 +6702,13 @@ func live354RecorderWagerReplay(
         "ORIGINAL_354_RECORDING_CHANGED"
     )
 
-    let temp = FileManager.default.temporaryDirectory
-        .appendingPathComponent(
-            "pi-recorder-wager-" + UUID().uuidString
-        )
-    defer {
-        try? FileManager.default.removeItem(at: temp)
-    }
+    // Test output belongs to this validation run. Preserve it on failure so
+    // a strict action/projection assertion leaves its original-frame evidence.
+    let temp = output.deletingPathExtension().appendingPathExtension("replay")
+    try require(!FileManager.default.fileExists(atPath:temp.path) &&
+        !FileManager.default.fileExists(atPath:output.path),
+        "PRIOR354_OUTPUT_ALREADY_EXISTS")
+    print("PRIOR354_REPLAY_DIRECTORY: \(temp.path)")
 
     for sub in ["frames", "accepted", "responses"] {
         try FileManager.default.createDirectory(
@@ -5930,6 +6815,7 @@ func live354RecorderWagerReplay(
     let originalOCR=await recorder.localOCR
     let originalBoards=await recorder.localBoard
     let originalCards=await recorder.localCardBacks
+    let originalMemberships=await recorder.publishedPhysicalMembership
     let namedProofs=await recorder.namedCardEvidence
     let blindProofs=await recorder.handPhysicalBlinds
     let dealerProofs=await recorder.verifiedVisualButtons
@@ -5938,7 +6824,8 @@ func live354RecorderWagerReplay(
                      _ c:[FrameCardPairs],_ n:[String:NamedCardPresence],
                      _ v:[String:OriginalVisualButton])->[Event] {
         verifiedRiverAllIns(actions:a,ocr:originalOCR,boards:b,cards:c,frames:storedFrames,
-            named:n,blinds:blindProofs,visuals:v,committed:expectedEvents,root:temp)
+            named:n,blinds:blindProofs,visuals:v,committed:expectedEvents,root:temp,
+            memberships:physicalSeatEvidence(ocr:originalOCR,board:b,cards:c).seats)
     }
     try require(replayProbe(originalActionCandidates,originalBoards,originalCards,namedProofs,dealerProofs).count==1,
         "RIVER_ALLIN_POSITIVE_REPLAY_MISSING")
@@ -6275,14 +7162,106 @@ func live354RecorderWagerReplay(
         "UTG":"Santiago1516jf"
     ],"Kkos101")
 
+    guard let anonymousBB = positionRows.first(where: {
+        $0.hand == "2874689539"
+    })?.seats.first(where: { $0.role == "BB" }) else {
+        throw Problem("UNKNOWN_BB_POSITION_MISSING")
+    }
     try require(
-        positionRows.first {
-            $0.hand == "2874689539"
-        }!.seats.first {
-            $0.role == "BB"
-        }!.identityBasis.contains("POSTED_1_BB_ONLY"),
-        "UNKNOWN_BB_NAME_INVENTED"
+        anonymousBB.player == nil &&
+        anonymousBB.identityBasis == "TWO_FRAME_UNNAMED_HOLE_CARD; POSTED_1_BB_PHYSICAL_SEAT" &&
+        abs(anonymousBB.x-h2!.bigBlind.seatX) < 0.012 &&
+        abs(anonymousBB.y-h2!.bigBlind.seatY) < 0.012 &&
+        [166,167].allSatisfy { n in
+            let observed = originalCards[n-1]
+            let wantedFingerprint = n == 166 ? h2!.firstFingerprint : h2!.confirmedFingerprint
+            return observed.frame == n && observed.hand == "2874689539" &&
+                observed.sourceFingerprint == wantedFingerprint &&
+                (observed.pairs + (observed.faceUpPairs ?? [])).filter { pair in
+                    abs(pair.x-anonymousBB.x) < 0.030 &&
+                    (1.0-anonymousBB.y)-pair.y > 0.030 &&
+                    (1.0-anonymousBB.y)-pair.y < 0.085
+                }.count == 1
+        },
+        "UNKNOWN_BB_CARD_EVIDENCE_OR_IDENTITY_CHANGED"
     )
+    print("UNKNOWN_BB_ORIGINAL_CARD_PROOF_PASS frames=166,167 posting=1BB name=UNRESOLVED")
+
+    // Exercise the repaired seven-seat path using the original JPEG-derived
+    // pairs and the Recorder-owned full physical membership snapshot.
+    let prior354PriorCards = originalCards[165]
+    let prior354NowCards = originalCards[166]
+    func prior354AtAnonymousBB(_ pair:LocalCardPair) -> Bool {
+        abs(pair.x-anonymousBB.x) < 0.030 &&
+        (1.0-anonymousBB.y)-pair.y > 0.030 &&
+        (1.0-anonymousBB.y)-pair.y < 0.085
+    }
+    let prior354BBPairs = (prior354NowCards.pairs +
+        (prior354NowCards.faceUpPairs ?? [])).filter(prior354AtAnonymousBB)
+    let prior354BBMembers = originalMemberships.filter {
+        $0.hand == "2874689539" && $0.dealtIn &&
+        abs($0.x-anonymousBB.x) < 0.030 &&
+        abs($0.y-anonymousBB.y) < 0.025
+    }
+    try require(prior354BBPairs.count == 1 && prior354BBMembers.count == 1,
+        "PRIOR354_ANONYMOUS_BB_NEGATIVE_FIXTURE_AMBIGUOUS")
+    func prior354OrderProbe(
+        _ priorCards:FrameCardPairs,
+        _ nowCards:FrameCardPairs,
+        _ membership:[PhysicalSeatMembership]
+    ) -> HandSeatOrder? {
+        handSeatOrder(h2!, prior:a, now:b,
+            priorBoard:originalBoards[165], nowBoard:originalBoards[166],
+            priorCards:priorCards, nowCards:nowCards,
+            memberships:membership)
+    }
+    func prior354ChangedPairs(
+        _ observed:FrameCardPairs,
+        removingAnonymousBB:Bool = false,
+        adding:[LocalCardPair] = []
+    ) -> FrameCardPairs {
+        FrameCardPairs(frame:observed.frame,
+            sourceFingerprint:observed.sourceFingerprint,
+            hand:observed.hand,
+            pairs:observed.pairs.filter {
+                !removingAnonymousBB || !prior354AtAnonymousBB($0)
+            } + adding,
+            faceUpPairs:observed.faceUpPairs.map { pairs in
+                pairs.filter {
+                    !removingAnonymousBB || !prior354AtAnonymousBB($0)
+                }
+            })
+    }
+    try require(prior354OrderProbe(prior354PriorCards,prior354NowCards,
+        originalMemberships) != nil,
+        "PRIOR354_ANONYMOUS_BB_POSITIVE_CONTROL_MISSING")
+    try require(prior354OrderProbe(prior354PriorCards,
+        prior354ChangedPairs(prior354NowCards,removingAnonymousBB:true),
+        originalMemberships) == nil,
+        "PRIOR354_ONE_FRAME_ANONYMOUS_BB_CARDS_ACCEPTED")
+    try require(prior354OrderProbe(prior354PriorCards,
+        prior354ChangedPairs(prior354NowCards,adding:[prior354BBPairs[0]]),
+        originalMemberships) == nil,
+        "PRIOR354_DUPLICATE_ANONYMOUS_BB_PAIR_ACCEPTED")
+    let prior354UnexplainedPair = LocalCardPair(x:0.5,y:0.5)
+    try require(!prior354AtAnonymousBB(prior354UnexplainedPair) &&
+        prior354OrderProbe(
+            prior354ChangedPairs(prior354PriorCards,adding:[prior354UnexplainedPair]),
+            prior354ChangedPairs(prior354NowCards,adding:[prior354UnexplainedPair]),
+            originalMemberships) == nil,
+        "PRIOR354_UNEXPLAINED_NON_BB_PAIR_ACCEPTED")
+    let prior354WithoutBBMember = originalMemberships.filter {
+        !($0.hand == "2874689539" &&
+          $0.physicalSeatID == prior354BBMembers[0].physicalSeatID)
+    }
+    try require(prior354OrderProbe(prior354PriorCards,prior354NowCards,
+        prior354WithoutBBMember) == nil,
+        "PRIOR354_MISSING_DEALT_MEMBERSHIP_ACCEPTED")
+    try require(prior354OrderProbe(prior354PriorCards,prior354NowCards,
+        originalMemberships + [prior354BBMembers[0]]) == nil,
+        "PRIOR354_DUPLICATE_DEALT_MEMBERSHIP_ACCEPTED")
+    print("PRIOR354_ANONYMOUS_BB_NEGATIVES_PASS cases=5 original_frames=166,167")
+
 
     func ocr(_ n:Int) throws -> LocalOCRFrame {
         try d.decode(
@@ -6305,8 +7284,9 @@ func live354RecorderWagerReplay(
             now:b,
             priorBoard:boards[n-2],
             nowBoard:boards[n-1],
-            priorCards:cards[n-2],
-            nowCards:cards[n-1]
+            priorCards:originalCards[n-2],
+            nowCards:originalCards[n-1],
+            memberships:originalMemberships
         )
 
         try require(
@@ -6332,8 +7312,9 @@ func live354RecorderWagerReplay(
                 now:b,
                 priorBoard:boards[n-2],
                 nowBoard:boards[n-1],
-                priorCards:cards[n-2],
-                nowCards:cards[n-1]
+                priorCards:originalCards[n-2],
+                nowCards:originalCards[n-1],
+                memberships:originalMemberships
             ) == nil,
             "SWAPPED_BLINDS_ACCEPTED"
         )
@@ -6356,8 +7337,9 @@ func live354RecorderWagerReplay(
                 now:b,
                 priorBoard:boards[n-2],
                 nowBoard:boards[n-1],
-                priorCards:cards[n-2],
-                nowCards:cards[n-1]
+                priorCards:originalCards[n-2],
+                nowCards:originalCards[n-1],
+                memberships:originalMemberships
             ) == nil,
             "CROSS_HAND_POSITION_ACCEPTED"
         )
@@ -6516,11 +7498,94 @@ func live354RecorderWagerReplay(
     let positionLines=shown.components(separatedBy:"\n").filter {
         $0.hasPrefix("  [POSITION] ")
     }
-    let withoutPositions=withoutNotes.components(
-        separatedBy:"\n"
-    ).filter {
+    // Validate the added membership against frame-owned card/name evidence
+    // before removing precisely that block from the historical comparison.
+    // No action, legacy roster, amount, or position line is excluded here.
+    let projection = await recorder.publishedPhysicalMembership
+    let savedProjection = try d.decode([PhysicalSeatMembership].self,
+        from:Data(contentsOf:temp.appendingPathComponent("observed_physical_dealt_seats.json")))
+    let projectedHand = "2874689539"
+    let members = projection.filter { $0.hand == projectedHand && $0.dealtIn }.sorted {
+        ($0.firstCardFrame ?? Int.max) == ($1.firstCardFrame ?? Int.max)
+            ? $0.physicalSeatID < $1.physicalSeatID
+            : ($0.firstCardFrame ?? Int.max) < ($1.firstCardFrame ?? Int.max)
+    }
+    try require(savedProjection == projection && !members.isEmpty &&
+        Set(members.map(\.physicalSeatID)).count == members.count &&
+        Set(members.compactMap { $0.player?.lowercased() }).count == members.compactMap(\.player).count,
+        "PRIOR354_MEMBERSHIP_PROJECTION_MISSING_OR_DUPLICATED")
+    func memberFrameOwned(_ n:Int) -> Bool {
+        guard n >= 1 && n <= checkpoint.cursor else { return false }
+        let o = originalOCR[n-1], b = originalBoards[n-1], c = originalCards[n-1]
+        return o.frame == n && b.frame == n && c.frame == n && o.capture.error == nil &&
+            currentLocalHand(o.capture) == projectedHand && b.hand == projectedHand &&
+            c.hand == projectedHand && o.sourceFingerprint == b.sourceFingerprint &&
+            o.sourceFingerprint == c.sourceFingerprint
+    }
+    func memberCards(_ member:PhysicalSeatMembership,_ n:Int) -> Bool {
+        guard memberFrameOwned(n), originalBoards[n-1].visibleBoardCount == 0 else { return false }
+        let seat = LocalOCRLine(text:"physical seat",confidence:1,x:member.x,y:member.y)
+        return (originalCards[n-1].pairs + (originalCards[n-1].faceUpPairs ?? [])).filter {
+            physicalCardPairAt($0,name:seat)
+        }.count == 1
+    }
+    var expectedMembership = ["PHYSICAL DEALT-IN MEMBERS: \(members.count); names are separate same-hand observations."]
+    for member in members {
+        guard let first = member.firstCardFrame, let last = member.lastCardFrame else {
+            throw Problem("PRIOR354_DEALT_MEMBER_WITHOUT_CARD_FRAMES")
+        }
+        try require(member.x.isFinite && member.y.isFinite && member.x >= 0 && member.x <= 1 &&
+            member.y >= 0 && member.y <= 1 && !member.physicalSeatID.isEmpty &&
+            member.firstObservedFrame >= 1 && member.firstObservedFrame <= first &&
+            first <= last && last <= member.lastObservedFrame && member.lastObservedFrame <= checkpoint.cursor &&
+            memberCards(member,first) && memberCards(member,last) &&
+            ["CAPTURE_START_PHYSICAL_HOLE_CARDS","SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS",
+             "LATER_RECOGNIZED_SAME_HAND_PHYSICAL_HOLE_CARDS"].contains(member.membershipBasis),
+            "PRIOR354_DEALT_MEMBER_LACKS_ORIGINAL_CARD_EVIDENCE")
+        if member.membershipBasis == "LATER_RECOGNIZED_SAME_HAND_PHYSICAL_HOLE_CARDS" {
+            try require(memberCards(member,first+1),"PRIOR354_LATE_MEMBER_LACKS_TWO_CARD_FRAMES")
+        }
+        if let folded = member.foldActionFrame {
+            try require(folded >= first && folded <= checkpoint.cursor,
+                "PRIOR354_MEMBERSHIP_FOLD_OUTSIDE_OBSERVED_HAND")
+        }
+        let identity:String
+        if let name = member.player {
+            let named = member.nameSourceFrames
+            try require(named.count == 2 && named[1] == named[0]+1 && named.allSatisfy { n in
+                guard memberFrameOwned(n) else { return false }
+                return originalOCR[n-1].capture.lines.filter {
+                    $0.confidence >= 0.8 && $0.text == name &&
+                    abs($0.x-member.x) < 0.030 && abs($0.y-member.y) < 0.025
+                }.count == 1
+            },"PRIOR354_MEMBER_NAME_LACKS_SAME_HAND_NAMEPLATES")
+            let nameFrames = named.map(String.init).joined(separator:",")
+            if let folded = member.foldActionFrame, named[0] > folded {
+                identity = "UNKNOWN_\(member.physicalSeatID); later same-seat nameplate \(name), frames \(nameFrames); identity at deal unverified"
+            } else { identity = "\(name); nameplate_frames=\(nameFrames)" }
+        } else {
+            try require(member.nameSourceFrames.isEmpty,"PRIOR354_UNNAMED_MEMBER_HAS_UNBOUND_NAME_PROOF")
+            identity = "UNKNOWN_" + member.physicalSeatID
+        }
+        expectedMembership.append("DEALT-IN \(identity); physical_seat_id=\(member.physicalSeatID); " +
+            "first_cards_frame=\(first); basis=\(member.membershipBasis)" +
+            (member.foldActionFrame.map { "; physical_fold_frame=\($0)" } ?? ""))
+    }
+    var comparedLines = withoutNotes.components(separatedBy:"\n")
+    func isMembershipLine(_ line:String) -> Bool {
+        line.hasPrefix("PHYSICAL DEALT-IN MEMBERS: ") || line.hasPrefix("DEALT-IN ")
+    }
+    try require(comparedLines.count > expectedMembership.count &&
+        comparedLines.first == originalText.components(separatedBy:"\n").first &&
+        Array(comparedLines.dropFirst().prefix(expectedMembership.count)) == expectedMembership &&
+        comparedLines.filter(isMembershipLine) == expectedMembership &&
+        !originalText.components(separatedBy:"\n").contains(where:isMembershipLine),
+        "PRIOR354_ADDED_MEMBERSHIP_TEXT_NOT_EVIDENCE_BACKED")
+    comparedLines.removeSubrange(1..<(1+expectedMembership.count))
+    let withoutPositions=comparedLines.filter {
         !$0.hasPrefix("  [POSITION] ")
     }.joined(separator:"\n")
+    print("PRIOR354_MEMBERSHIP_PROJECTION_PASS original_card_and_name_frames_checked=\(members.count)")
 
     try require(
         positionLines.count==8 &&
@@ -6531,7 +7596,9 @@ func live354RecorderWagerReplay(
             $0.contains("SB: poker5068")
         }) &&
         positionLines.contains(where:{
-            $0.contains("BB: NAME UNKNOWN")
+            $0.contains("BB: NAME UNKNOWN (1 BB posting; hole cards observed)") &&
+            $0.contains("same-hand hole-card proof; name unverified") &&
+            !$0.contains("dealt-in status unverified")
         }),
         "CURRENT_HAND_VERIFIED_POSITION_HEADER_MISSING"
     )
@@ -6580,7 +7647,8 @@ func live354RecorderWagerReplay(
         verifiedHandPositionLines(
             hand:hand,through:cursor,blinds:positionBlinds,
             visuals:visual,ocr:positionOCR,
-            board:positionBoards,cards:positionCards
+            board:positionBoards,cards:positionCards,
+            memberships:originalMemberships
         )
     }
 
@@ -6739,6 +7807,66 @@ func live354RecorderWagerReplay(
     print("INLINE_CONTRIBUTION_NEGATIVES_PASS rejected=8")
 
 
+    // A first recovered publication must reproduce the completed projection.
+    // Compare full text, including verified positions; no normalization or
+    // second publish may hide a cache-initialization/publication-order defect.
+    func prior354ProjectionSnapshot() throws -> [String:Data] {
+        let files = [
+            "authoritative_checkpoint.json",
+            "current_hand.txt",
+            "observed_physical_dealt_seats.json",
+            "observed_hand_blind_seats.json",
+            "observed_hand_seat_order.json",
+            "observed_hand_visual_dealer.json",
+            "observed_named_hole_card_pairs.json",
+            "observed_verified_dealt_in_rosters.json",
+            "observed_causal_dealt_in_rosters.json",
+            "observed_causal_blind_rings.json",
+            "observed_native_wager_correlations.json"
+        ]
+        let historyFolder = temp.appendingPathComponent("history",isDirectory:true)
+        let historyNames = try FileManager.default.contentsOfDirectory(
+            atPath:historyFolder.path).sorted()
+        let expectedHandFiles = Set(events.map { "hand_\($0.hand).txt" })
+        try require(historyNames.contains("index.json") &&
+            expectedHandFiles.isSubset(of:Set(historyNames)),
+            "PRIOR354_RESTORE_HISTORY_FILES_MISSING")
+        let relativeFiles = files + historyNames.map { "history/" + $0 }
+        var snapshot = [String:Data]()
+        for relative in relativeFiles {
+            let file = temp.appendingPathComponent(relative)
+            try require(FileManager.default.fileExists(atPath:file.path),
+                "PRIOR354_RESTORE_PROJECTION_MISSING_\(relative)")
+            snapshot[relative] = try Data(contentsOf:file)
+        }
+        return snapshot
+    }
+
+    let prior354BeforeRestore = try prior354ProjectionSnapshot()
+    let prior354Restored = Recorder(
+        directory:temp,
+        live:temp.appendingPathComponent("live.txt"),
+        verbose:false,
+        localSemanticOnly:true
+    )
+    try await prior354Restored.publish()
+    let prior354AfterRestore = try prior354ProjectionSnapshot()
+    let prior354RestoredEvents = await prior354Restored.events
+    let prior354RestoredCursor = await prior354Restored.cursor
+    let prior354RestoredStatus = await prior354Restored.status()
+    try require(prior354BeforeRestore == prior354AfterRestore,
+        "PRIOR354_FIRST_RESTORED_PUBLISH_CHANGED_PROJECTIONS")
+    try require(prior354RestoredEvents == events &&
+        prior354RestoredCursor == checkpoint.cursor &&
+        prior354RestoredStatus.stopped &&
+        prior354RestoredStatus.pending == 0 &&
+        prior354RestoredStatus.calls == 0,
+        "PRIOR354_FIRST_RESTORED_PUBLISH_CHANGED_DURABLE_STATE")
+    print("PRIOR354_FIRST_RESTORED_PUBLISH_PASS " +
+        "projection_files=\(prior354BeforeRestore.count) " +
+        "current_hand_and_history=BYTE_IDENTICAL positions=PRESERVED " +
+        "events=\(prior354RestoredEvents.count) cursor=\(prior354RestoredCursor) api_calls=0")
+
     let summary: [String:Any] = [
         "schema":"PI_RECORDER_WAGER_FULL_REPLAY_V1",
         "original_frames_verified":354,
@@ -6760,10 +7888,14 @@ func live354RecorderWagerReplay(
         },
         "api_calls":calls,
         "new_authoritative_actions":1,
+        "first_restored_publish_projections_identical":true,
+        "restored_projection_file_count":prior354BeforeRestore.count,
         "current_hand_unchanged":false,
         "inline_verified_contributions":5,
         "displayed_verified_seat_positions":7,
         "unnamed_big_blind":"UNRESOLVED",
+        "unnamed_big_blind_hole_cards_verified":true,
+        "anonymous_big_blind_negative_cases":5,
         "raise_to_certified":false
     ]
 
@@ -8149,7 +9281,7 @@ func verifiedHandPositionLines(
     blinds:[String:HandPhysicalBlinds],
     visuals:[String:OriginalVisualButton],
     ocr:[LocalOCRFrame], board:[LocalBoardObservation],
-    cards:[FrameCardPairs]
+    cards:[FrameCardPairs],memberships:[PhysicalSeatMembership]
 ) -> [String] {
     guard let blind=blinds[hand], let visual=visuals[hand],
           blind.hand==hand, visual.hand==hand,
@@ -8175,7 +9307,8 @@ func verifiedHandPositionLines(
     guard let order=handSeatOrder(
               blind,prior:ocr[n-2],now:ocr[n-1],
               priorBoard:board[n-2],nowBoard:board[n-1],
-              priorCards:cards[n-2],nowCards:cards[n-1]
+              priorCards:cards[n-2],nowCards:cards[n-1],
+              memberships:memberships
           ),
           order.hand==hand,
           order.buttonPlayerInferred==visual.buttonPlayer,
@@ -8203,10 +9336,13 @@ func verifiedHandPositionLines(
     ]
 
     for seat in order.seats {
-        let identity=seat.player ??
-            "NAME UNKNOWN (1 BB physical posting only)"
+        let anonymousCards = seat.player == nil &&
+            seat.identityBasis.contains("TWO_FRAME_UNNAMED_HOLE_CARD")
+        let identity=seat.player ?? (anonymousCards
+            ? "NAME UNKNOWN (1 BB posting; hole cards observed)"
+            : "NAME UNKNOWN (1 BB physical posting only)")
         let scope=seat.player==nil
-            ? "name and dealt-in status unverified"
+            ? (anonymousCards ? "same-hand hole-card proof; name unverified" : "name and dealt-in status unverified")
             : "same-hand hole-card name proof"
 
         lines.append(
@@ -8224,7 +9360,8 @@ func handSeatOrder(
     priorBoard: LocalBoardObservation,
     nowBoard: LocalBoardObservation,
     priorCards: FrameCardPairs,
-    nowCards: FrameCardPairs
+    nowCards: FrameCardPairs,
+    memberships: [PhysicalSeatMembership]
 ) -> HandSeatOrder? {
     guard blind.firstFrame == prior.frame,
           blind.confirmedFrame == now.frame,
@@ -8261,12 +9398,47 @@ func handSeatOrder(
                   blind.firstFingerprint,
                   blind.confirmedFingerprint
               ]
-          }),
-          priorCards.pairs.count +
-              (priorCards.faceUpPairs ?? []).count == named.count,
-          nowCards.pairs.count +
-              (nowCards.faceUpPairs ?? []).count == named.count
+          })
     else { return nil }
+
+    // Account for every pair without treating an unreadable name as no cards.
+    // The positional model already includes a frozen anonymous BB anchor.
+    // Allow its two-frame pair only when every other pair is uniquely named.
+    func unboundPairs(_ observed:FrameCardPairs, _ capture:LocalOCRCapture) -> [LocalCardPair]? {
+        let pairs = observed.pairs + (observed.faceUpPairs ?? [])
+        var owned = Set<Int>()
+        for member in named {
+            let labels = capture.lines.filter {
+                $0.text == member.player && $0.confidence >= 0.8
+            }
+            guard labels.count == 1 else { return nil }
+            let matches = pairs.indices.filter {
+                physicalCardPairAt(pairs[$0],name:labels[0])
+            }
+            guard matches.count == 1, owned.insert(matches[0]).inserted else { return nil }
+        }
+        return pairs.indices.filter { !owned.contains($0) }.map { pairs[$0] }
+    }
+    guard let priorUnbound = unboundPairs(priorCards,prior.capture),
+          let nowUnbound = unboundPairs(nowCards,now.capture)
+    else { return nil }
+    let anonymousBBHasCards:Bool
+    if priorUnbound.isEmpty && nowUnbound.isEmpty {
+        anonymousBBHasCards = false
+    } else {
+        func atBigBlind(_ pair:LocalCardPair) -> Bool {
+            abs(pair.x-blind.bigBlind.seatX) < 0.030 &&
+            (1.0-blind.bigBlind.seatY)-pair.y > 0.030 &&
+            (1.0-blind.bigBlind.seatY)-pair.y < 0.085
+        }
+        guard blind.bigBlind.name == nil,
+              priorUnbound.count == 1, nowUnbound.count == 1,
+              atBigBlind(priorUnbound[0]), atBigBlind(nowUnbound[0]),
+              abs(priorUnbound[0].x-nowUnbound[0].x) < 0.018,
+              abs(priorUnbound[0].y-nowUnbound[0].y) < 0.018
+        else { return nil }
+        anonymousBBHasCards = true
+    }
 
     var anchors = [
         (name: String?, x: Double, y: Double, basis: String)
@@ -8306,7 +9478,8 @@ func handSeatOrder(
     guard bb.count <= 1 else { return nil }
 
     if let i = bb.first {
-        guard i != sb[0],
+        guard !anonymousBBHasCards,
+              i != sb[0],
               blind.bigBlind.name == nil ||
               anchors[i].name == blind.bigBlind.name
         else { return nil }
@@ -8318,13 +9491,35 @@ func handSeatOrder(
             nil,
             blind.bigBlind.seatX,
             blind.bigBlind.seatY,
-            "POSTED_1_BB_ONLY; HOLE_CARDS_NOT_MACHINE_CERTIFIED"
+            anonymousBBHasCards
+                ? "TWO_FRAME_UNNAMED_HOLE_CARD; POSTED_1_BB_PHYSICAL_SEAT"
+                : "POSTED_1_BB_ONLY; HOLE_CARDS_NOT_MACHINE_CERTIFIED"
         ))
     }
 
     guard (3...10).contains(anchors.count) else {
         return nil
     }
+
+    // A current card-present subset is not the complete dealt-in ring.
+    // Include known folded and later-recognized members from this Recorder snapshot.
+    // Names and action order are not inputs to this physical coverage check.
+    let dealt = memberships.filter { $0.hand == blind.hand && $0.dealtIn }
+    guard !dealt.isEmpty,
+          Set(dealt.map { $0.physicalSeatID }).count == dealt.count
+    else { return nil }
+    var covered = Set<Int>()
+    for member in dealt {
+        let locations = anchors.indices.filter {
+            abs(anchors[$0].x-member.x) < 0.030 &&
+            abs(anchors[$0].y-member.y) < 0.025
+        }
+        guard locations.count == 1, covered.insert(locations[0]).inserted
+        else { return nil }
+    }
+    guard anchors.indices.allSatisfy({
+        covered.contains($0) || anchors[$0].basis.hasPrefix("POSTED_1_BB_ONLY")
+    }) else { return nil }
 
     let cx = (
         anchors.map { $0.x }.min()! +
@@ -9512,8 +10707,10 @@ func fullScreenRedBackPairs(
         let y: Int
         let w: Int
         let h: Int
+        let legacy: Bool
     }
 
+    var allBoxes = [Component]()
     var boxes = [Component]()
 
     for i in 1..<count where pixels[i] > 0 {
@@ -9521,21 +10718,29 @@ func fullScreenRedBackPairs(
         let hh = y1[i]-y0[i]+1
         let fill = Double(pixels[i])/Double(ww*hh)
 
-        if Double(ww)>0.034*Double(w) &&
+        let legacy = Double(ww)>0.034*Double(w) &&
            Double(ww)<0.078*Double(w) &&
            Double(hh)>0.035*Double(h) &&
            Double(hh)<0.09*Double(h) &&
            fill>0.75 &&
            Double(ww)/Double(hh)>1.08 &&
+           Double(ww)/Double(hh)<1.85
+        let candidate = Component(x:x0[i],y:y0[i],w:ww,h:hh,legacy:legacy)
+        if legacy { boxes.append(candidate) }
+        // A transparent status plate can leave an entire portrait card red,
+        // while its partner is split at the plate. Retain both shapes.
+        if Double(ww)>0.034*Double(w) && Double(ww)<0.078*Double(w) &&
+           Double(hh)>0.035*Double(h) && Double(hh)<0.15*Double(h) &&
+           fill>0.65 && Double(ww)/Double(hh)>0.50 &&
            Double(ww)/Double(hh)<1.85 {
-            boxes.append(Component(
-                x:x0[i],y:y0[i],w:ww,h:hh
-            ))
+            allBoxes.append(candidate)
         }
     }
 
     let sorted = boxes.sorted { $0.x < $1.x }
     var pairs = [LocalCardPair]()
+    var used = Set<String>()
+    func key(_ c: Component) -> String { "\(c.x),\(c.y),\(c.w),\(c.h)" }
 
     for a in sorted {
         let partners = sorted.filter { b in
@@ -9550,6 +10755,7 @@ func fullScreenRedBackPairs(
 
         if partners.count == 1 {
             let b = partners[0]
+            used.insert(key(a)); used.insert(key(b))
             pairs.append(LocalCardPair(
                 x:Double(a.x+b.x+b.w)/2/Double(w),
                 y:Double(min(a.y,b.y)+max(a.h,b.h)/2)/Double(h)
@@ -9557,9 +10763,170 @@ func fullScreenRedBackPairs(
         }
     }
 
+
+    // Additional pairs use the same globally discovered components. There
+    // are no table coordinates, seat crops, OCR labels, or turn assumptions.
+    // Existing pair detections and their anchors above remain unchanged.
+    func portrait(_ c: Component) -> Bool {
+        let aspect = Double(c.h)/Double(c.w)
+        return !c.legacy && aspect >= 1.10 && aspect <= 1.85
+    }
+    func capFill(_ c: Component, _ capHeight: Int) -> Double {
+        guard capHeight > 0 && capHeight <= c.h else { return 0 }
+        var red = 0
+        for yy in c.y..<(c.y+capHeight) {
+            for xx in c.x..<(c.x+c.w) {
+                if mask[yy*w+xx] != 0 { red += 1 }
+            }
+        }
+        return Double(red)/Double(c.w*capHeight)
+    }
+    struct AdditionalPair {
+        let a: Component
+        let b: Component
+        let capHeight: Int
+    }
+    let available = allBoxes.filter { !used.contains(key($0)) }
+        .sorted { $0.x < $1.x }
+    var additions = [AdditionalPair]()
+    for a in available {
+        for b in available where b.x > a.x {
+            let gap = Double(b.x-a.x-a.w)
+            guard gap >= -0.10*Double(a.w), gap <= 0.32*Double(a.w),
+                  abs(a.y-b.y) <= Int(0.014*Double(h)),
+                  abs(a.w-b.w) < Int(0.25*Double(a.w)),
+                  portrait(a) || portrait(b),
+                  a.legacy || portrait(a), b.legacy || portrait(b)
+            else { continue }
+            // Anchor at the visible upper-cap position for both clipped and
+            // full-height cards. This preserves downstream seat association.
+            let capHeight: Int
+            if a.legacy || b.legacy {
+                capHeight = min(a.h,b.h)
+            } else {
+                // Complete bodies must share a tight top baseline. A loose
+                // fan of cards during dealing is not a seated hole-card pair.
+                guard abs(a.y-b.y) <= Int(0.006*Double(h)),
+                      abs(a.h-b.h) < Int(0.20*Double(min(a.h,b.h)))
+                else { continue }
+                capHeight = Int((Double(min(a.w,b.w))/1.25).rounded())
+            }
+            guard Double(capHeight)>0.035*Double(h),
+                  Double(capHeight)<0.09*Double(h),
+                  Double(a.w)/Double(capHeight)>1.08,
+                  Double(a.w)/Double(capHeight)<1.85,
+                  Double(b.w)/Double(capHeight)>1.08,
+                  Double(b.w)/Double(capHeight)<1.85,
+                  capFill(a,capHeight)>0.75, capFill(b,capHeight)>0.75
+            else { continue }
+            additions.append(AdditionalPair(a:a,b:b,capHeight:capHeight))
+        }
+    }
+    for item in additions {
+        let ak = key(item.a), bk = key(item.b)
+        // Ambiguous or overlapping components never supply a new pair.
+        guard additions.filter({ key($0.a)==ak || key($0.b)==ak }).count == 1,
+              additions.filter({ key($0.a)==bk || key($0.b)==bk }).count == 1
+        else { continue }
+        pairs.append(LocalCardPair(
+            x:Double(item.a.x+item.b.x+item.b.w)/2/Double(w),
+            y:Double(min(item.a.y,item.b.y)+item.capHeight/2)/Double(h)
+        ))
+    }
+
     return pairs.sorted {
         $0.y == $1.y ? $0.x < $1.x : $0.y < $1.y
     }
+}
+
+// Full-frame fallback for translucent card backs. Weaker red alone is never
+// enough: both card caps need strong-red pixels and neutral top/side outlines.
+// Existing detections remain authoritative and keep their original anchors.
+func outlinedDimRedBackPairs(
+    strong: [UInt8], dimMask: [UInt8], outline: [UInt8],
+    width w: Int, height h: Int, existing: [LocalCardPair]
+) -> [LocalCardPair] {
+    guard w > 0 && h > 0 && strong.count == w*h &&
+          dimMask.count == w*h && outline.count == w*h else { return existing }
+    var labels = [Int32](repeating:0,count:w*h)
+    var dsu = RedMaskDSU()
+    for y in 0..<h {
+        for x in 0..<w where dimMask[y*w+x] != 0 {
+            let i = y*w+x
+            let left: Int32 = x > 0 ? labels[i-1] : 0
+            let up: Int32 = y > 0 ? labels[i-w] : 0
+            if left == 0 && up == 0 { labels[i] = dsu.add() }
+            else if left == 0 { labels[i] = up }
+            else if up == 0 { labels[i] = left }
+            else { labels[i] = left; if left != up { dsu.merge(left,up) } }
+        }
+    }
+    let count = dsu.parents.count
+    var x0 = [Int](repeating:w,count:count), y0 = [Int](repeating:h,count:count)
+    var x1 = [Int](repeating:0,count:count), y1 = [Int](repeating:0,count:count)
+    var pixels = [Int](repeating:0,count:count)
+    for y in 0..<h {
+        for x in 0..<w where labels[y*w+x] != 0 {
+            let root = Int(dsu.find(labels[y*w+x]))
+            pixels[root] += 1
+            x0[root] = min(x0[root],x); y0[root] = min(y0[root],y)
+            x1[root] = max(x1[root],x); y1[root] = max(y1[root],y)
+        }
+    }
+    struct Cap { let x: Int, y: Int, w: Int, h: Int }
+    let sideBand = max(1,Int(0.005*Double(w)))
+    let topBand = max(1,Int(0.008*Double(h)))
+    var caps = [Cap]()
+    for i in 1..<count where pixels[i] > 0 {
+        let x = x0[i], y = y0[i], ww = x1[i]-x+1, hh = y1[i]-y+1
+        guard Double(ww)>0.034*Double(w), Double(ww)<0.078*Double(w),
+              Double(hh)>0.035*Double(h), Double(hh)<0.09*Double(h),
+              Double(ww)/Double(hh)>1.08, Double(ww)/Double(hh)<1.85,
+              Double(pixels[i])/Double(ww*hh)>0.75,
+              x >= sideBand, y >= topBand, x+ww+sideBand <= w else { continue }
+        var strongPixels = 0
+        for yy in y..<(y+hh) {
+            for xx in x..<(x+ww) where strong[yy*w+xx] != 0 { strongPixels += 1 }
+        }
+        guard Double(strongPixels)/Double(ww*hh) >= 0.45 else { continue }
+        var topColumns = 0, leftRows = 0, rightRows = 0
+        for xx in x..<(x+ww) {
+            if ((y-topBand)..<y).contains(where:{ outline[$0*w+xx] != 0 }) { topColumns += 1 }
+        }
+        for yy in y..<(y+hh) {
+            if ((x-sideBand)..<x).contains(where:{ outline[yy*w+$0] != 0 }) { leftRows += 1 }
+            if ((x+ww)..<(x+ww+sideBand)).contains(where:{ outline[yy*w+$0] != 0 }) { rightRows += 1 }
+        }
+        guard Double(topColumns)/Double(ww) >= 0.5,
+              Double(leftRows)/Double(hh) >= 0.5,
+              Double(rightRows)/Double(hh) >= 0.5 else { continue }
+        caps.append(Cap(x:x,y:y,w:ww,h:hh))
+    }
+    var candidates = [(Int,Int)]()
+    for a in caps.indices {
+        for b in caps.indices where caps[b].x > caps[a].x {
+            let left = caps[a], right = caps[b]
+            let gap = Double(right.x-left.x-left.w)
+            guard gap >= -0.10*Double(left.w), gap <= 0.32*Double(left.w),
+                  abs(left.y-right.y) <= Int(0.014*Double(h)),
+                  abs(left.w-right.w) < Int(0.25*Double(left.w)),
+                  abs(left.h-right.h) < Int(0.30*Double(left.h)) else { continue }
+            candidates.append((a,b))
+        }
+    }
+    var result = existing
+    for (a,b) in candidates {
+        guard candidates.filter({ $0.0 == a || $0.1 == a }).count == 1,
+              candidates.filter({ $0.0 == b || $0.1 == b }).count == 1 else { continue }
+        let left = caps[a], right = caps[b]
+        let pair = LocalCardPair(
+            x:Double(left.x+right.x+right.w)/2/Double(w),
+            y:Double(min(left.y,right.y)+max(left.h,right.h)/2)/Double(h))
+        guard !result.contains(where:{ abs($0.x-pair.x) < 0.025 && abs($0.y-pair.y) < 0.025 })
+        else { continue }
+        result.append(pair)
+    }
+    return result.sorted { $0.y == $1.y ? $0.x < $1.x : $0.y < $1.y }
 }
 
 #if os(macOS)
@@ -9593,6 +10960,8 @@ func fullScreenCardBackPairs(image: CGImage) -> [LocalCardPair] {
     guard rendered else { return [] }
 
     var mask = [UInt8](repeating:0,count:w*h)
+    var dimMask = [UInt8](repeating:0,count:w*h)
+    var outline = [UInt8](repeating:0,count:w*h)
 
     for i in 0..<(w*h) {
         let r = Int(rgba[i*4])
@@ -9603,11 +10972,16 @@ func fullScreenCardBackPairs(image: CGImage) -> [LocalCardPair] {
            r*100>150*b && r-g>32 {
             mask[i] = 1
         }
+        if r>55 && r*100>135*g && r*100>150*b && r-g>20 {
+            dimMask[i] = 1
+        }
+        let low = min(r,min(g,b)), high = max(r,max(g,b))
+        if low >= 85 && high >= 120 && high-low <= 64 { outline[i] = 1 }
     }
 
-    return fullScreenRedBackPairs(
-        mask:mask,width:w,height:h
-    )
+    let existing = fullScreenRedBackPairs(mask:mask,width:w,height:h)
+    return outlinedDimRedBackPairs(strong:mask,dimMask:dimMask,outline:outline,
+        width:w,height:h,existing:existing)
 }
 
 func fullScreenCardBackPairs(jpeg: URL) throws -> [LocalCardPair] {
@@ -10750,7 +12124,8 @@ func corroboratedPhysicalPreflopFolds(
 }
 
 func physicalPreflopFoldOrderNote(_ event: Event) -> String {
-    guard event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED"),
+    guard (event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") ||
+           event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ")),
           event.evidence.contains("within_frame_order=UNKNOWN") else { return "" }
     return " [physical fold confirmed; within-frame order UNKNOWN; display order is not execution order]"
 }
@@ -12770,14 +14145,16 @@ func evidenceBackedDisplayFrame(_ event: Event) -> Int {
            event.evidence.contains("LAGGED_BLIND_FOLD_CERTIFIED") ||
            event.evidence.contains("OPENING_PREFLOP_FOLD_RECONCILED; PRIOR_NAMEPLATE") ||
            event.evidence.contains("ALL_IN_PHYSICAL_CERTIFIED") ||
-           event.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "))
+           event.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; ") ||
+           event.evidence.hasPrefix("PHYSICAL_ACTION_BATCH_CERTIFIED; ") ||
+           event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "))
     else { return event.frame }
 
     let marker = (event.evidence.contains(
         "STAGGERED_PREFLOP_FOLD_CERTIFIED"
     ) || event.evidence.contains(
         "PHYSICAL_PREFLOP_FOLD_CERTIFIED"
-    )) ? "physical_action_frame=" : "physical_overlay_frame="
+    ) || event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ")) ? "physical_action_frame=" : "physical_overlay_frame="
 
     let displayMarker = event.evidence.hasPrefix(
         "DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; "
