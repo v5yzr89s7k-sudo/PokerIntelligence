@@ -896,7 +896,10 @@ func localWinnerSignals(_ lines: [LocalOCRLine]) -> [LocalOCRLine] {
         let fusedWinner = text.range(
             of: "^[0-9]+(?:\\.[0-9]+)?\\s*B{1,2}\\s*WINN?ER$",
             options: .regularExpression) != nil
-        if line.confidence >= 0.8 && (text == "WINNER" || text == "WINER" || fusedWinner) {
+        let fusedWinnerSuffix = text.range(
+        of: "^WINN?ER[0-9]{1,4}(?:\\.[0-9]{1,3})?\\s*B{1,2}$",
+        options: .regularExpression) != nil
+    if line.confidence >= 0.8 && (text == "WINNER" || text == "WINER" || fusedWinner || fusedWinnerSuffix) {
             signals.append(LocalOCRLine(text: "WINNER", confidence: line.confidence,
                 x: line.x, y: line.y))
         }
