@@ -919,12 +919,23 @@ func localWinnerSignals(_ lines: [LocalOCRLine]) -> [LocalOCRLine] {
     return signals
 }
 
+// Normalize completed action labels only; the original OCR stays unchanged.
+// ALL-IN candidates still require independent physical certification.
+func completedActionLabel(_ raw: String) -> String {
+    let text = raw.trimmingCharacters(in: .whitespaces).uppercased()
+    if text == "FOLDR" { return "FOLD" }
+    if text == "RAISER" { return "RAISE" }
+    if text == "ATI-IN" { return "ALL-IN" }
+    return text
+}
+
 func plausibleACRPlayerName(_ raw: String) -> Bool {
     let name = raw.trimmingCharacters(in: .whitespaces)
-    guard name.range(of:"^[A-Za-z0-9_]{3,31}$",
+    let excludedKey = name.uppercased().replacingOccurrences(of:".",with:"")
+    guard name.range(of:"^[A-Za-z0-9_.]{3,31}$",
                      options:.regularExpression) != nil,
           name.range(of:"[A-Za-z]",options:.regularExpression) != nil,
-          name.range(of:"^[0-9]+(?:\\.[0-9]+)?BB$",
+          excludedKey.range(of:"^[0-9]+BB$",
                      options:[.regularExpression,.caseInsensitive]) == nil
     else { return false }
     let excluded = Set(["FOLD","FOLDR","CALL","RAISE","RAISER",
@@ -932,7 +943,7 @@ func plausibleACRPlayerName(_ raw: String) -> Bool {
         "ANTE","ANTER","POSTBB","POSTSB","ALLIN","POT",
         "TOTAL","TIME","BANK","TIMEBANK","CURRENT","PREVIOUS",
         "SHOW","SIT","SITOUT","SITTING","OUT","OPTIONS","DEALER"])
-    return !excluded.contains(name.uppercased())
+    return !excluded.contains(excludedKey)
 }
 
 func localOverlayTransitions(_ before: LocalOCRFrame, _ after: LocalOCRFrame) -> [LocalOverlayCandidate] {
@@ -1158,10 +1169,7 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
           currentLocalHand(older.capture) == hand else { return [] }
 
     func completedLabel(_ raw: String) -> String {
-        let text = raw.trimmingCharacters(in: .whitespaces).uppercased()
-        if text == "RAISER" { return "RAISE" }
-        if text == "FOLDR" { return "FOLD" }
-        return text
+        completedActionLabel(raw)
     }
 
     let permitted = Set(["FOLD", "CALL", "RAISE", "BET", "CHECK", "ALL-IN"])
@@ -2264,6 +2272,49 @@ func roundedWagerAnnotation(
         committed:committed,root:root,through:cursor)
 }
 
+// Read-only numeric context. Reuse the Recorder's frozen blind authority.
+// Any fallback sees only the action prefix, during both live publication
+// and recovery. Later occupants cannot replace a verified hand ring.
+func causalWagerOwnership(
+    hand:String, beforeFrame:Int,
+    ocr:[LocalOCRFrame], board:[LocalBoardObservation], cards:[FrameCardPairs],
+    frozenBlind:BlindButtonEvidence? = nil
+) -> (blind:BlindButtonEvidence?, roster:PhysicalDealtInRoster?) {
+    guard beforeFrame >= 2, beforeFrame <= ocr.count,
+          beforeFrame <= board.count, beforeFrame <= cards.count
+    else { return (nil,nil) }
+    let retained:BlindButtonEvidence?
+    if let proof=frozenBlind,
+       proof.hand == hand, proof.firstFrame >= 1,
+       proof.firstFrame+1 == proof.confirmedFrame,
+       proof.confirmedFrame <= beforeFrame,
+       confirmedBlindButton(ocr[proof.firstFrame-1],ocr[proof.confirmedFrame-1]) == proof {
+        retained=proof
+    } else { retained=nil }
+    var blind=retained
+    var roster:PhysicalDealtInRoster?
+    for n in 2...beforeFrame {
+        guard currentLocalHand(ocr[n-2].capture) == hand,
+              currentLocalHand(ocr[n-1].capture) == hand else { continue }
+        if retained == nil,
+           let candidate=confirmedBlindButton(ocr[n-2],ocr[n-1]),
+           candidate.hand == hand, candidate.confirmedFrame <= beforeFrame,
+           candidate.clockwiseRing.count > (blind?.clockwiseRing.count ?? 0) {
+            blind=candidate
+        }
+        if n < beforeFrame,
+           let candidate=physicalRosterCandidate(
+               previous:ocr[n-2],current:ocr[n-1],
+               previousBoard:board[n-2],currentBoard:board[n-1],
+               previousCards:cards[n-2],currentCards:cards[n-1]),
+           candidate.hand == hand, (candidate.rosterFrame < beforeFrame),
+           candidate.clockwiseRing.count > (roster?.clockwiseRing.count ?? 0) {
+            roster=candidate
+        }
+    }
+    return (blind,roster)
+}
+
 func verifiedActionContributionSuffix(
     _ e:Event, _ proofs:[RecorderObservedWager],
     _ candidates:[LocalActionCandidate], _ ocr:[LocalOCRFrame],
@@ -2772,11 +2823,6 @@ func verifiedFiveFrameAllIns(
               actions.filter({
                   $0.frame==f && $0.hand==hand
               }).count==1,
-              let member=named[hand+"|"+c.player],
-              member.priorFrame>=1,
-              member.confirmedFrame==member.priorFrame+1,
-              member.confirmedFrame<f-1,
-              member.sourceFingerprints.count==2,
               !committed.contains(where:{
                   $0.hand==hand && $0.kind=="action" &&
                   ($0.text=="\(c.player) folds." ||
@@ -2805,6 +2851,7 @@ func verifiedFiveFrameAllIns(
         else{continue}
 
         let observed=Array((f-2)...(f+2))
+        let member=named[hand+"|"+c.player]
 
         func original(
             _ n:Int,_ fingerprint:String
@@ -2838,24 +2885,29 @@ func verifiedFiveFrameAllIns(
                 original(n,fp)
         }),
         c.beforeFingerprint==ocr[f-2].sourceFingerprint,
-        c.currentFingerprint==ocr[f-1].sourceFingerprint,
-        member.hand==hand,
-        member.player==c.player,
-        original(
-            member.priorFrame,
-            member.sourceFingerprints[0]),
-        original(
-            member.confirmedFrame,
-            member.sourceFingerprints[1]),
-        namedCardPresence(
-            previous:ocr[member.priorFrame-1],
-            current:ocr[member.confirmedFrame-1],
-            previousBoard:boards[member.priorFrame-1],
-            currentBoard:boards[member.confirmedFrame-1],
-            previousCards:cards[member.priorFrame-1],
-            currentCards:cards[member.confirmedFrame-1]
-        ).contains(member)
+        c.currentFingerprint==ocr[f-1].sourceFingerprint
         else{continue}
+
+        // Preserve the established named-member route and all of its gates.
+        // A present but invalid member never falls back to later ownership.
+        if let member=member {
+            guard member.priorFrame>=1,
+                  member.confirmedFrame==member.priorFrame+1,
+                  member.confirmedFrame<f-1,
+                  member.sourceFingerprints.count==2,
+                  member.hand==hand, member.player==c.player,
+                  original(member.priorFrame,member.sourceFingerprints[0]),
+                  original(member.confirmedFrame,member.sourceFingerprints[1]),
+                  namedCardPresence(
+                      previous:ocr[member.priorFrame-1],
+                      current:ocr[member.confirmedFrame-1],
+                      previousBoard:boards[member.priorFrame-1],
+                      currentBoard:boards[member.confirmedFrame-1],
+                      previousCards:cards[member.priorFrame-1],
+                      currentCards:cards[member.confirmedFrame-1]
+                  ).contains(member)
+            else{continue}
+        }
 
         func near(
             _ l:LocalOCRLine,
@@ -2890,9 +2942,7 @@ func verifiedFiveFrameAllIns(
             let overlay=lines.filter {
                 $0.confidence>=0.8 &&
                 near($0,c.x,c.y) &&
-                $0.text.trimmingCharacters(
-                    in:.whitespaces
-                ).uppercased()=="ALL-IN"
+                completedActionLabel($0.text)=="ALL-IN"
             }
 
             let zero=lines.filter {
@@ -2922,9 +2972,7 @@ func verifiedFiveFrameAllIns(
         // frames preceding the first ALL-IN overlay.
         let beforeOverlayLines = ocr[f-3].capture.lines + ocr[f-2].capture.lines
         let previous = beforeOverlayLines.contains { l in
-            l.text.trimmingCharacters(
-                in:.whitespaces
-            ).uppercased()=="ALL-IN" &&
+            completedActionLabel(l.text)=="ALL-IN" &&
             near(l,c.x,c.y)
         }
 
@@ -2943,6 +2991,45 @@ func verifiedFiveFrameAllIns(
                   c.y-l.y<0.065
               }.count==1
         else{continue}
+
+        var membershipEvidence=""
+        if let member=member {
+            membershipEvidence="named_cards_earlier=\(member.confirmedFrame); "
+        } else {
+            // A recording can start after the deal. Only a stable flop or
+            // turn and unique ownership on both before images may replace
+            // missing earlier membership; this never supplies a blind/deal.
+            let street=boards[f-1].visibleBoardCount
+            guard [3,4].contains(street),
+                  observed.allSatisfy({boards[$0-1].visibleBoardCount==street}),
+                  plausibleACRPlayerName(c.player),
+                  ocr[f-3].sourceFingerprint != ocr[f-2].sourceFingerprint
+            else{continue}
+            var priorPlate:LocalOCRLine?
+            var priorPair:LocalCardPair?
+            var uniqueOwnership=true
+            for n in [f-2,f-1] {
+                let lines=ocr[n-1].capture.lines
+                let names=lines.filter{$0.confidence>=0.8 && $0.text==c.player}
+                guard names.count==1, let name=names.first,
+                      near(name,c.x,c.y),
+                      priorPlate.map({abs($0.x-name.x)<0.018 && abs($0.y-name.y)<0.018}) ?? true
+                else{uniqueOwnership=false;break}
+                let pairs=cards[n-1].pairs + (cards[n-1].faceUpPairs ?? [])
+                let own=pairs.filter{physicalCardPairAt($0,name:name)}
+                guard own.count==1, let pair=own.first,
+                      priorPair.map({abs($0.x-pair.x)<0.018 && abs($0.y-pair.y)<0.018}) ?? true,
+                      lines.filter({$0.confidence>=0.8 && plausibleACRPlayerName($0.text) &&
+                          physicalCardPairAt(pair,name:$0)}).count==1,
+                      lines.filter({$0.confidence>=0.8 &&
+                          $0.text.trimmingCharacters(in:.whitespaces)=="\(c.beforeStackBB) BB" &&
+                          abs($0.x-name.x)<0.024 && name.y-$0.y>0.025 && name.y-$0.y<0.065}).count==1
+                else{uniqueOwnership=false;break}
+                priorPlate=name;priorPair=pair
+            }
+            guard uniqueOwnership else{continue}
+            membershipEvidence="named_cards_earlier=\(f-1); membership=SAME_HAND_POSTFLOP_OWNERSHIP; initial_deal_NOT_OBSERVED; "
+        }
 
 
         // A displayed all-in total can include chips already committed on
@@ -2992,7 +3079,7 @@ func verifiedFiveFrameAllIns(
         }
 
         var blindEvidence = "blind_original_images=UNKNOWN; blind_positions=UNKNOWN; "
-        if let blind=blinds[hand], blind.hand==hand,
+        if member != nil, let blind=blinds[hand], blind.hand==hand,
            blind.firstFrame>=1,
            blind.confirmedFrame==blind.firstFrame+1,
            blind.confirmedFrame<f,
@@ -3008,7 +3095,7 @@ func verifiedFiveFrameAllIns(
             "observed_stack=\(c.beforeStackBB)->0 BB; " +
             "displayed_wager=\(wager.amountBB) BB; " +
             contributionEvidence +
-            "named_cards_earlier=\(member.confirmedFrame); " +
+            membershipEvidence +
             blindEvidence +
             "pot_and_raise_to_UNKNOWN; fingerprints: " +
             observed.map {
@@ -3286,14 +3373,20 @@ func independentFrameGroupActions(
                 physicalCardPairAt($0,name:plate)
             }.count
         }
+        // A subsequent DON'T SHOW label is only a continuation of an
+        // already observed FOLD; it can never establish that first action.
+        let foldNoShowContinuation = c.overlay == "FOLD" &&
+            label(f,"FOLD") && !noShowAtSeat(ocr[f-1].capture,plate) &&
+            ((f+1)...confirmed).allSatisfy({noShowAtSeat(ocr[$0-1].capture,plate)})
         guard [f-2,f-1].allSatisfy({ n in
             label(n,c.player.uppercased()) && pairCount(n) == 1 &&
                 stack(n).map { distance($0,before) <= tolerance } == true &&
                 !label(n,c.overlay)
-        }), [f,f+1].allSatisfy({ label($0,c.overlay) }),
+        }), label(f,c.overlay),
+        (foldNoShowContinuation || label(f+1,c.overlay)),
         (f...confirmed).allSatisfy({ n in
             stack(n).map { distance($0,after) <= tolerance } == true &&
-                !noShowAtSeat(ocr[n-1].capture,plate)
+                (foldNoShowContinuation && n>f || !noShowAtSeat(ocr[n-1].capture,plate))
         }) else { continue }
 
         if c.overlay == "FOLD" {
@@ -3371,6 +3464,7 @@ func independentFrameGroupActions(
             "within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
             "new_completed_overlay_and_own_stack_and_cards_checked; " +
             "observed_stack=\(before)->\(after) BB; " + amountProof +
+            (foldNoShowContinuation ? "explicit_FOLD_precedes_DONT_SHOW; " : "") +
             "original fingerprints: " + ids.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
         // Keep the canonical action text unchanged; a read-only projection
         // displays the separately checked quantities from this proof.
@@ -4397,11 +4491,15 @@ actor Recorder {
         for n in max(2,recorderWagerScannedThrough+1)...upper {
             let candidates=localActions.filter{$0.frame==n}
             for c in candidates {
-                let positionalReady = blindPositions[c.hand] != nil && physicalRosters[c.hand] != nil
+                guard ["BET","RAISE","CALL"].contains(c.overlay) else { continue }
+                let context=causalWagerOwnership(hand:c.hand,beforeFrame:c.beforeFrame,
+                    ocr:localOCR,board:localBoard,cards:localCardBacks,
+                    frozenBlind:frozenActionBlindPositions[c.hand])
+                let positionalReady = context.blind != nil && context.roster != nil
                 var contribution:String? = nil
                 var authority="READ_ONLY_ORIGINAL_FRAMES_AND_BLIND_PROOF; NO_RAISE_TO"
                 if positionalReady,
-                   let blind=blindPositions[c.hand],let roster=physicalRosters[c.hand],
+                   let blind=context.blind,let roster=context.roster,
                    blind.firstFrame>=1,blind.confirmedFrame<=frames.count,
                    roster.priorFrame>=1,roster.rosterFrame<=frames.count,
                    roster.rosterFrame<c.beforeFrame {
