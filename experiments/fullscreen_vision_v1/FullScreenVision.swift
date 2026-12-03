@@ -929,6 +929,7 @@ func completedActionLabel(_ raw: String) -> String {
     if text == "FOLDR" { return "FOLD" }
     if text == "RAISER" { return "RAISE" }
     if text == "ATI-IN" { return "ALL-IN" }
+    if text == "ALI-IN" { return "ALL-IN" }
     return text
 }
 
