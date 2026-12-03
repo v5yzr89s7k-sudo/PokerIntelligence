@@ -4200,6 +4200,369 @@ struct HandArchiveEntry: Codable {
     let events: Int
     let actions: Int
 }
+struct PIExistingCardReceiptLine {
+    let frame: Int
+    let kind: String
+    let cards: [String]
+}
+
+func piAPIReportObject(_ url: URL) throws -> [String:Any] {
+    guard let object = try JSONSerialization.jsonObject(
+        with: Data(contentsOf:url)
+    ) as? [String:Any] else {
+        throw Problem("Card API receipt is not a JSON object")
+    }
+    return object
+}
+
+func piAPIString(_ object:[String:Any], _ key:String) -> String {
+    object[key] as? String ?? ""
+}
+
+func piAPIInt(_ object:[String:Any], _ key:String) -> Int {
+    object[key] as? Int ?? -1
+}
+
+func piNormalizedCards(
+    _ object:[String:Any],
+    kind:String,
+    count:Int
+) -> [String]? {
+    let key = kind == "hero" ? "hero_cards" : "board"
+    let required = kind == "hero" ? 2 : count
+
+    guard let raw = object[key] as? [String],
+          raw.count == required else {
+        return nil
+    }
+
+    let ranks = Set("23456789TJQKA".map(String.init))
+    let suits = Set("cdhs".map(String.init))
+
+    let result = raw.map { card -> String in
+        let symbols = Array(card)
+        guard symbols.count == 2 else { return "" }
+
+        let rank = String(symbols[0]).uppercased()
+        let suit = String(symbols[1]).lowercased()
+
+        return ranks.contains(rank) && suits.contains(suit)
+            ? rank+suit : ""
+    }
+
+    return result.allSatisfy({ !$0.isEmpty }) &&
+        Set(result).count == result.count ? result : nil
+}
+
+func piAPIReceiptResult(_ bytes:Data) throws -> [String:Any] {
+    guard let root = try JSONSerialization.jsonObject(
+        with:bytes
+    ) as? [String:Any],
+          root["status"] as? String == "completed",
+          let output = root["output"] as? [[String:Any]] else {
+        throw Problem("Card API raw response incomplete")
+    }
+
+    let texts = output.flatMap { row -> [String] in
+        (row["content"] as? [[String:Any]] ?? []).compactMap {
+            part -> String? in
+            guard part["type"] as? String == "output_text" else {
+                return nil
+            }
+            return part["text"] as? String
+        }
+    }
+
+    guard texts.count == 1,
+          let opening = texts[0].firstIndex(of:"{"),
+          let ending = texts[0].lastIndex(of:"}"),
+          opening <= ending,
+          let object = try JSONSerialization.jsonObject(
+            with:Data(texts[0][opening...ending].utf8)
+          ) as? [String:Any] else {
+        throw Problem("Card API response JSON invalid")
+    }
+
+    return object
+}
+
+func piAPIReceiptLines(
+    hand:String,
+    through cursor:Int,
+    root:URL,
+    frames:[Frame],
+    ocr:[LocalOCRFrame],
+    board:[LocalBoardObservation],
+    receiptsDirectory:URL
+) throws -> [String] {
+    let report = try piAPIReportObject(
+        receiptsDirectory.appendingPathComponent(
+            "card_api_result_receipts.json"
+        )
+    )
+
+    try require(
+        piAPIString(report,"schema") ==
+            "PI_EXISTING_CARD_API_TRANSPORT_V1",
+        "Card API receipt schema mismatch"
+    )
+
+    guard let requests = report["requests"]
+        as? [[String:Any]] else {
+        throw Problem("Card API receipt list missing")
+    }
+
+    try require(
+        requests.count > 0 && requests.count <= 50,
+        "Card API receipt count outside bounded limit"
+    )
+
+    var accepted = [PIExistingCardReceiptLine]()
+    var identities = Set<String>()
+
+    for entry in requests {
+        guard piAPIString(entry,"hand") == hand else {
+            continue
+        }
+
+        let frame = piAPIInt(entry,"frame")
+
+        if frame > cursor {
+            continue
+        }
+
+        let kind = piAPIString(entry,"kind")
+        let count = piAPIInt(entry,"physical_board_count")
+
+        try require(
+            frame > 0 &&
+            frame <= frames.count &&
+            frame <= ocr.count &&
+            frame <= board.count &&
+            (kind == "hero" || kind == "board") &&
+            [3,4,5].contains(count),
+            "Card API source frame or street invalid"
+        )
+
+        try require(
+            piAPIString(entry,"model") == "gpt-4.1-mini" &&
+            piAPIString(entry,"status") ==
+                "API_REPORTED_CARDS_UNPUBLISHED" &&
+            piAPIString(entry,"image_mode") ==
+                (kind == "hero" ? "crop" : "both"),
+            "Card API receipt unresolved or unexpected reader mode"
+        )
+
+        let expectedReader = kind == "hero"
+            ? "src/api/hero_cards_reader_core.py"
+            : "src/api/board_reader_core.py"
+
+        let expectedReaderSHA = kind == "hero"
+            ? "sha256:d939f0eab853fd525f874689386c0e0d2c2c3a4cb892513639c6384395e9abbd"
+            : "sha256:4d0e11ad83e376cb57fa26ffa37929e94de2a4fe0df3d6184d8f9075f6b32bcf"
+
+        try require(
+            piAPIString(entry,"source_reader") ==
+                expectedReader &&
+            piAPIString(entry,"reader_sha256") ==
+                expectedReaderSHA,
+            "Receipt not from pinned existing API reader"
+        )
+
+        let originalFrame = frames[frame-1]
+        let originalOCR = ocr[frame-1]
+        let physicalBoard = board[frame-1]
+
+        try require(
+            originalFrame.id == frame &&
+            originalFrame.file ==
+                String(format:"frames/%06d.jpg",frame) &&
+            originalOCR.frame == frame &&
+            physicalBoard.frame == frame &&
+            currentLocalHand(originalOCR.capture) == hand &&
+            physicalBoard.hand == hand &&
+            physicalBoard.visibleBoardCount == count &&
+            originalOCR.sourceFingerprint ==
+                physicalBoard.sourceFingerprint,
+            "Card receipt physical hand or street mismatch"
+        )
+
+        let fingerprint = try frameFingerprint(
+            Data(contentsOf:root.appendingPathComponent(
+                originalFrame.file
+            ))
+        )
+
+        try require(
+            fingerprint == originalOCR.sourceFingerprint &&
+            fingerprint ==
+                piAPIString(entry,"original_image_fingerprint"),
+            "Original screenshot fingerprint mismatch"
+        )
+
+        let rawName = piAPIString(
+            entry,"raw_response_path"
+        )
+
+        let expectedName = String(
+            format:"raw/%@_%06d.json",
+            kind,frame
+        )
+
+        try require(
+            rawName == expectedName,
+            "API response path not hand/frame scoped"
+        )
+
+        let raw = try Data(
+            contentsOf:receiptsDirectory.appendingPathComponent(
+                rawName
+            )
+        )
+
+        try require(
+            frameFingerprint(raw) ==
+                piAPIString(entry,"raw_response_sha256"),
+            "Raw API response checksum mismatch"
+        )
+
+        let result = try piAPIReceiptResult(raw)
+
+        let confidence = (
+            result["confidence"] as? NSNumber
+        )?.doubleValue ?? -1
+
+        let receiptConfidence = (
+            entry["api_confidence"] as? NSNumber
+        )?.doubleValue ?? -1
+
+        try require(
+            confidence >= 0.8 &&
+            confidence <= 1.0 &&
+            abs(confidence-receiptConfidence) < 0.000001,
+            "API confidence below threshold or altered"
+        )
+
+        guard let rawCards = piNormalizedCards(
+            result,kind:kind,count:count
+        ),
+        let receiptCards = entry["cards"] as? [String],
+        rawCards == receiptCards else {
+            throw Problem(
+                "Receipt disagrees with original API response"
+            )
+        }
+
+        try require(
+            identities.insert(
+                "\(hand)|\(kind)|\(frame)"
+            ).inserted,
+            "Duplicate card receipt"
+        )
+
+        accepted.append(
+            PIExistingCardReceiptLine(
+                frame:frame,
+                kind:kind,
+                cards:rawCards
+            )
+        )
+    }
+
+    guard !accepted.isEmpty else {
+        return []
+    }
+
+    let heroes = accepted.filter {
+        $0.kind == "hero"
+    }.sorted {
+        $0.frame < $1.frame
+    }
+
+    let boards = accepted.filter {
+        $0.kind == "board"
+    }.sorted {
+        $0.frame < $1.frame
+    }
+
+    if let first = heroes.first {
+        try require(
+            heroes.allSatisfy {
+                $0.cards == first.cards
+            },
+            "Conflicting hero-card API results"
+        )
+    }
+
+    if boards.count > 1 {
+        for i in 1..<boards.count {
+            try require(
+                boards[i].cards.count >=
+                    boards[i-1].cards.count &&
+                Array(
+                    boards[i].cards.prefix(
+                        boards[i-1].cards.count
+                    )
+                ) == boards[i-1].cards,
+                "Conflicting board cards or street progression"
+            )
+        }
+    }
+
+    if let hero = heroes.first,
+       let latest = boards.last {
+        try require(
+            Set(hero.cards).isDisjoint(
+                with:Set(latest.cards)
+            ),
+            "Hero and community cards collide"
+        )
+    }
+
+    var result = [
+        "API-REPORTED CARD IDENTITIES — EXISTING READERS; MATCHED ORIGINAL FRAME AND PHYSICAL STREET"
+    ]
+
+    if let hero = heroes.first {
+        result.append(
+            "  Hero Cards: \(hero.cards.joined(separator:" ")) " +
+            "[API-reported; original frame \(hero.frame)]"
+        )
+    }
+
+    for count in [3,4,5] {
+        let grouped = boards.filter {
+            $0.cards.count == count
+        }
+
+        if let line = grouped.first {
+            let label = count == 3
+                ? "FLOP"
+                : (count == 4 ? "TURN" : "RIVER")
+
+            let newCards = count == 3
+                ? line.cards
+                : Array(line.cards[(count-1)...])
+
+            let observed = grouped.map {
+                String($0.frame)
+            }.joined(separator:",")
+
+            result.append(
+                "  \(label): \(newCards.joined(separator:" ")) " +
+                "[API-reported; original frames \(observed); " +
+                "full board \(line.cards.joined(separator:" "))]"
+            )
+        }
+    }
+
+    result.append(
+        "  Card API results do not certify actions, timing, pots, or payouts."
+    )
+
+    return result
+}
+
 struct HandArchiveIndex: Codable {
     let version: Int
     let cursor: Int
@@ -4972,6 +5335,16 @@ actor Recorder {
             if !archivalPositions.isEmpty {
                 lines += archivalPositions + [""]
             }
+            if let path = ProcessInfo.processInfo.environment["PI_CARD_API_RECEIPTS_DIRECTORY"], !path.isEmpty {
+                do {
+                    let linesFromAPI = try piAPIReceiptLines(hand:hand,through:cursor,root:directory,
+                        frames:frames,ocr:localOCR,board:localBoard,
+                        receiptsDirectory:URL(fileURLWithPath:path,isDirectory:true))
+                    if !linesFromAPI.isEmpty { lines += linesFromAPI + [""] }
+                } catch {
+                    lines += ["API CARD IDENTITIES WITHHELD — invalid receipt; authoritative actions unchanged.", ""]
+                }
+            }
             let ordered = accepted.enumerated().sorted { x,y in
                 let a = evidenceBackedDisplayFrame(x.element)
                 let b = evidenceBackedDisplayFrame(y.element)
@@ -5179,6 +5552,16 @@ actor Recorder {
                 )
             }
 
+            if let path = ProcessInfo.processInfo.environment["PI_CARD_API_RECEIPTS_DIRECTORY"], !path.isEmpty {
+                do {
+                    let linesFromAPI = try piAPIReceiptLines(hand:hand,through:cursor,root:directory,
+                        frames:frames,ocr:localOCR,board:localBoard,
+                        receiptsDirectory:URL(fileURLWithPath:path,isDirectory:true))
+                    if !linesFromAPI.isEmpty { lines += linesFromAPI }
+                } catch {
+                    lines.append("API CARD IDENTITIES WITHHELD — invalid receipt; authoritative actions unchanged.")
+                }
+            }
             let firstLosses = immediateFolds.filter { fold in
                 fold.hand == hand &&
                 fold.currentStatus ==
