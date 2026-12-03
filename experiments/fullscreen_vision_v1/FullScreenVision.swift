@@ -4313,7 +4313,7 @@ func piAPIReceiptLines(
     }
 
     try require(
-        requests.count > 0 && requests.count <= 50,
+        requests.count <= 50,
         "Card API receipt count outside bounded limit"
     )
 
@@ -4340,7 +4340,7 @@ func piAPIReceiptLines(
             frame <= ocr.count &&
             frame <= board.count &&
             (kind == "hero" || kind == "board") &&
-            [3,4,5].contains(count),
+            (kind == "hero" ? [0,3,4,5].contains(count) : [3,4,5].contains(count)),
             "Card API source frame or street invalid"
         )
 
@@ -8877,6 +8877,20 @@ struct FullScreenVision {
                 try await handWindowRegression(
                     URL(fileURLWithPath:CommandLine.arguments[2])
                 )
+                return
+            }
+            if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--pi-card-republish" {
+                let dir = URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true)
+                let recorder = Recorder(
+                    directory:dir,
+                    live:dir.appendingPathComponent("live_hand.txt"),
+                    verbose:false,
+                    localSemanticOnly:true
+                )
+                try await recorder.publish()
+                let events = await recorder.events
+                let calls = await recorder.calls
+                print("PI_CARD_REPUBLICATION_PASS events=\(events.count) api_calls=\(calls)")
                 return
             }
             _ = NSApplication.shared
