@@ -3830,6 +3830,84 @@ func physicalSeatMembershipLines(_ seats:[PhysicalSeatMembership], hand:String) 
     }
 }
 
+func archivedBlindDerivedPositionLines(
+    hand:String, through cursor:Int,
+    blinds:[String:BlindButtonEvidence],
+    rosters:[String:PhysicalDealtInRoster],
+    ocr:[LocalOCRFrame],
+    memberships:[PhysicalSeatMembership]
+) -> [String] {
+    guard let b=blinds[hand], let r=rosters[hand],
+          b.hand==hand, r.hand==hand,
+          b.firstFrame>=1,
+          b.confirmedFrame==b.firstFrame+1,
+          b.confirmedFrame<=cursor,
+          b.confirmedFrame<=ocr.count,
+          r.priorFrame>=1,
+          r.rosterFrame==r.priorFrame+1,
+          r.rosterFrame<=b.firstFrame,
+          r.rosterFrame<=ocr.count,
+          b.firstFingerprint==ocr[b.firstFrame-1].sourceFingerprint,
+          b.confirmedFingerprint==ocr[b.confirmedFrame-1].sourceFingerprint,
+          r.sourceFingerprints==[
+              ocr[r.priorFrame-1].sourceFingerprint,
+              ocr[r.rosterFrame-1].sourceFingerprint
+          ],
+          confirmedBlindButton(
+              ocr[b.firstFrame-1],
+              ocr[b.confirmedFrame-1]
+          )==b,
+          b.clockwiseRing==r.clockwiseRing,
+          b.smallBlind==r.smallBlind,
+          b.bigBlind==r.bigBlind,
+          b.dealer==r.dealer,
+          b.basis.contains("BLIND_INFERRED_NOT_BUTTON_ICON_CONFIRMED")
+    else {return []}
+
+    let ring=b.clockwiseRing
+    let roles:[String]
+
+    switch ring.count {
+    case 3: roles=["SB","BB","BTN"]
+    case 4: roles=["SB","BB","UTG","BTN"]
+    case 5: roles=["SB","BB","UTG","CO","BTN"]
+    case 6: roles=["SB","BB","UTG","HJ","CO","BTN"]
+    case 7: roles=["SB","BB","UTG","LJ","HJ","CO","BTN"]
+    case 8: roles=["SB","BB","UTG","UTG+1","LJ","HJ","CO","BTN"]
+    case 9: roles=["SB","BB","UTG","UTG+1","UTG+2","LJ","HJ","CO","BTN"]
+    case 10: roles=["SB","BB","UTG","UTG+1","UTG+2","UTG+3","LJ","HJ","CO","BTN"]
+    default:return []
+    }
+
+    guard Set(ring).count==ring.count,
+          let sb=ring.firstIndex(of:b.smallBlind),
+          ring[(sb+1)%ring.count]==b.bigBlind,
+          ring[(sb+ring.count-1)%ring.count]==b.dealer
+    else {return []}
+
+    let named=memberships.filter{$0.hand==hand && $0.dealtIn}
+
+    guard named.count==ring.count,
+          Set(named.map{$0.physicalSeatID}).count==ring.count,
+          Set(named.compactMap{$0.player})==Set(ring),
+          named.allSatisfy({
+              $0.player != nil && $0.firstCardFrame != nil
+          })
+    else {return []}
+
+    var result=[
+        "POSITIONS — BLIND-DERIVED, BUTTON ICON NOT CERTIFIED; frozen same-hand dealt-in ring; evidence frames \(b.firstFrame)->\(b.confirmedFrame)"
+    ]
+
+    for i in roles.indices {
+        result.append(
+            "  [BLIND-DERIVED POSITION] \(roles[i]): \(ring[(sb+i)%ring.count])"
+        )
+    }
+
+    return result
+}
+
 func repeatedPhysicalWinner(
     _ candidate: LocalOverlayCandidate,
     candidates: [LocalOverlayCandidate],
@@ -4633,6 +4711,14 @@ actor Recorder {
                 "Missing actions, exact contributions and payouts remain UNKNOWN.", ""
             ]
             lines += physicalSeatMembershipLines(publishedPhysicalMembership,hand:hand) + [""]
+            let archivalPositions=archivedBlindDerivedPositionLines(
+                hand:hand,through:cursor,blinds:frozenActionBlindPositions,
+                rosters:frozenActionRosters,ocr:localOCR,
+                memberships:publishedPhysicalMembership
+            )
+            if !archivalPositions.isEmpty {
+                lines += archivalPositions + [""]
+            }
             let ordered = accepted.enumerated().sorted { x,y in
                 let a = evidenceBackedDisplayFrame(x.element)
                 let b = evidenceBackedDisplayFrame(y.element)
