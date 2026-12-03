@@ -2318,6 +2318,258 @@ func causalWagerOwnership(
     return (blind,roster)
 }
 
+// Read-only annotation of an existing committed blind CALL.
+// Never creates actions or certifies a raise-to amount.
+
+func verifiedBlindCompletionSuffix(
+    _ event: Event,
+    candidates: [LocalActionCandidate],
+    committed: [Event],
+    ocr: [LocalOCRFrame],
+    boards: [LocalBoardObservation],
+    blinds: [String:BlindButtonEvidence],
+    rosters: [String:PhysicalDealtInRoster],
+    through cursor: Int
+) -> String {
+    guard event.kind == "action",
+          event.frame <= cursor,
+          let blind = blinds[event.hand],
+          let roster = rosters[event.hand],
+          blind.hand == event.hand,
+          roster.hand == event.hand,
+          blind.basis.contains(
+              "BLIND_INFERRED_NOT_BUTTON_ICON_CONFIRMED"
+          ),
+          blind.firstFrame >= 1,
+          blind.confirmedFrame == blind.firstFrame + 1,
+          blind.confirmedFrame <= cursor,
+          blind.confirmedFrame <= ocr.count,
+          roster.priorFrame >= 1,
+          roster.rosterFrame == roster.priorFrame + 1,
+          roster.rosterFrame <= blind.firstFrame,
+          roster.rosterFrame <= ocr.count,
+          blind.clockwiseRing == roster.clockwiseRing,
+          blind.smallBlind == roster.smallBlind,
+          blind.bigBlind == roster.bigBlind,
+          blind.dealer == roster.dealer,
+          blind.clockwiseRing.count >= 3,
+          Set(blind.clockwiseRing).count ==
+              blind.clockwiseRing.count,
+          let sb = blind.clockwiseRing.firstIndex(
+              of: blind.smallBlind
+          ),
+          blind.clockwiseRing[
+              (sb+1)%blind.clockwiseRing.count
+          ] == blind.bigBlind,
+          blind.clockwiseRing[(sb + blind.clockwiseRing.count - 1) % blind.clockwiseRing.count] == blind.dealer,
+          blind.firstFingerprint ==
+              ocr[blind.firstFrame-1].sourceFingerprint,
+          blind.confirmedFingerprint ==
+              ocr[blind.confirmedFrame-1].sourceFingerprint,
+          roster.sourceFingerprints == [
+              ocr[roster.priorFrame-1].sourceFingerprint,
+              ocr[roster.rosterFrame-1].sourceFingerprint
+          ],
+          confirmedBlindButton(
+              ocr[blind.firstFrame-1],
+              ocr[blind.confirmedFrame-1]
+          ) == blind
+    else { return "" }
+
+    let locale = Locale(identifier:"en_US_POSIX")
+
+    func parse(_ text:String) -> Decimal? {
+        Decimal(string:text,locale:locale)
+    }
+
+    let tolerance = Decimal(
+        string:"0.01",locale:locale
+    )!
+
+    func distance(_ x:Decimal,_ y:Decimal) -> Decimal {
+        x >= y ? x-y : y-x
+    }
+
+    let calls = candidates.filter { c in
+        guard c.hand == event.hand,
+              c.overlay == "CALL",
+              c.player == blind.smallBlind ||
+                  c.player == blind.bigBlind,
+              c.beforeFrame == c.frame-1,
+              c.frame > blind.confirmedFrame,
+              c.frame <= cursor,
+              c.frame <= ocr.count,
+              c.frame <= boards.count,
+              c.beforeFrame >= 1,
+              c.labelConfidence >= 0.8,
+              localSemanticText(c) == event.text,
+              c.beforeFingerprint ==
+                  ocr[c.beforeFrame-1].sourceFingerprint,
+              c.currentFingerprint ==
+                  ocr[c.frame-1].sourceFingerprint,
+              currentLocalHand(
+                  ocr[c.beforeFrame-1].capture
+              ) == event.hand,
+              currentLocalHand(
+                  ocr[c.frame-1].capture
+              ) == event.hand,
+              boards[c.beforeFrame-1].hand == event.hand,
+              boards[c.frame-1].hand == event.hand,
+              boards[c.beforeFrame-1].visibleBoardCount == 0,
+              boards[c.frame-1].visibleBoardCount == 0,
+              boards[c.beforeFrame-1].sourceFingerprint ==
+                  c.beforeFingerprint,
+              boards[c.frame-1].sourceFingerprint ==
+                  c.currentFingerprint,
+              event.evidence.contains(c.beforeFingerprint),
+              event.evidence.contains(c.currentFingerprint)
+        else { return false }
+
+        if event.frame == c.frame {
+            return !c.sameFrameOrderUnknown &&
+                candidates.filter {
+                    $0.hand == c.hand &&
+                    $0.frame == c.frame
+                }.count == 1
+        }
+
+        return event.frame == c.frame+1 &&
+            c.sameFrameOrderUnknown &&
+            event.evidence.hasPrefix("MIXED_PREFLOP_CHAIN_CERTIFIED sequence=") &&
+            event.evidence.contains(
+                "action_frame=\(c.frame);"
+            ) &&
+            event.evidence.contains(
+                "physical_confirmation_frame=\(event.frame);"
+            )
+    }
+
+    guard calls.count == 1,
+          let call = calls.first,
+          let afterStack = call.afterStackBB,
+          let beforeAmount = parse(call.beforeStackBB),
+          let afterAmount = parse(afterStack),
+          beforeAmount > afterAmount,
+          !candidates.contains(where: {
+              $0.hand == event.hand &&
+              $0.player == call.player &&
+              $0.frame < call.frame &&
+              $0.frame >= blind.firstFrame &&
+              ["BET","RAISE","CALL","ALL-IN"]
+                  .contains($0.overlay)
+          }),
+          let posted = parse(
+              call.player == blind.smallBlind ? "0.5" : "1"
+          )
+    else { return "" }
+
+    let debit = beforeAmount-afterAmount
+    let total = debit+posted
+
+    // Only a single earlier non-blind preflop raise is
+    // admissible. A re-raise or ambiguous raise rejects
+    // this annotation rather than supplying a guessed total.
+
+    let raises = candidates.filter { c in
+        c.hand == event.hand &&
+        c.overlay == "RAISE" &&
+        c.frame > blind.confirmedFrame &&
+        c.frame < call.frame &&
+        c.frame <= cursor
+    }
+
+    guard raises.count == 1,
+          let raise = raises.first,
+          raise.player != blind.smallBlind,
+          raise.player != blind.bigBlind,
+          !raise.sameFrameOrderUnknown,
+          raise.beforeFrame == raise.frame-1,
+          raise.beforeFrame >= 1,
+          raise.frame <= ocr.count,
+          raise.frame <= boards.count,
+          raise.labelConfidence >= 0.8,
+          raise.beforeFingerprint ==
+              ocr[raise.beforeFrame-1].sourceFingerprint,
+          raise.currentFingerprint ==
+              ocr[raise.frame-1].sourceFingerprint,
+          currentLocalHand(
+              ocr[raise.beforeFrame-1].capture
+          ) == event.hand,
+          currentLocalHand(
+              ocr[raise.frame-1].capture
+          ) == event.hand,
+          boards[raise.beforeFrame-1].hand == event.hand,
+          boards[raise.frame-1].hand == event.hand,
+          boards[raise.beforeFrame-1].visibleBoardCount == 0,
+          boards[raise.frame-1].visibleBoardCount == 0,
+          boards[raise.beforeFrame-1].sourceFingerprint ==
+              raise.beforeFingerprint,
+          boards[raise.frame-1].sourceFingerprint ==
+              raise.currentFingerprint,
+          !candidates.contains(where: {
+              $0.hand == event.hand &&
+              $0.player == raise.player &&
+              $0.frame < raise.frame &&
+              $0.frame >= blind.firstFrame &&
+              ["BET","RAISE","CALL","ALL-IN"]
+                  .contains($0.overlay)
+          }),
+          let wager = raise.displayedWager,
+          wager.priorDisplayedWagerBB == nil,
+          let raised = parse(wager.amountBB),
+          let raiseAfter = raise.afterStackBB,
+          let raiseBeforeValue = parse(raise.beforeStackBB),
+          let raiseAfterValue = parse(raiseAfter),
+          raised > posted,
+          distance(
+              raiseBeforeValue-raiseAfterValue,raised
+          ) <= tolerance,
+          distance(total,raised) <= tolerance,
+          committed.filter({ e in
+              e.kind == "action" &&
+              e.hand == event.hand &&
+              e.frame == raise.frame &&
+              e.text == localSemanticText(raise) &&
+              e.evidence.contains(raise.beforeFingerprint) &&
+              e.evidence.contains(raise.currentFingerprint)
+          }).count == 1,
+          committed.filter({ e in
+              e.kind == "action" &&
+              e.hand == event.hand &&
+              e.text == event.text &&
+              e.frame == event.frame
+          }).count == 1,
+          !committed.contains(where: { e in
+              e.kind == "action" &&
+              e.hand == event.hand &&
+              e.frame > raise.frame &&
+              e.frame < event.frame &&
+              (
+                  e.text.contains(" raises") ||
+                  e.text.contains(" goes all-in")
+              )
+          })
+    else { return "" }
+
+    let role = call.player == blind.smallBlind ? "SB" : "BB"
+    let newAmount = NSDecimalNumber(
+        decimal:debit
+    ).stringValue
+    let postedAmount = NSDecimalNumber(
+        decimal:posted
+    ).stringValue
+    let matchedAmount = NSDecimalNumber(
+        decimal:raised
+    ).stringValue
+
+    return " [BLIND-COMPLETION \(role): posted " +
+        "\(postedAmount) BB + new stack debit " +
+        "\(newAmount) BB = \(matchedAmount) BB matched " +
+        "to earlier non-blind raise; price derived, " +
+        "independent raise-to UNVERIFIED; " +
+        "physical frame \(call.frame)]"
+}
+
 func verifiedActionContributionSuffix(
     _ e:Event, _ proofs:[RecorderObservedWager],
     _ candidates:[LocalActionCandidate], _ ocr:[LocalOCRFrame],
@@ -4739,9 +4991,16 @@ actor Recorder {
                 let roundedNote = exactNote.isEmpty
                     ? cachedRoundedWagerNote(e) : ""
 
+                let blindCompletionNote = verifiedBlindCompletionSuffix(
+                    e,candidates:localActions,committed:accepted,
+                    ocr:localOCR,boards:localBoard,
+                    blinds:frozenActionBlindPositions,
+                    rosters:frozenActionRosters,through:cursor
+                )
+
                 lines.append(
                     "\(timing) [\(e.kind)/\(e.basis)] " +
-                    "\(e.text)\(exactNote)\(roundedNote)\(physicalPreflopFoldOrderNote(e))\(independentFrameGroupNote(e))"
+                    "\(e.text)\(exactNote)\(roundedNote)\(blindCompletionNote)\(physicalPreflopFoldOrderNote(e))\(independentFrameGroupNote(e))"
                 )
                 lines.append("  evidence: \(e.evidence)")
             }
