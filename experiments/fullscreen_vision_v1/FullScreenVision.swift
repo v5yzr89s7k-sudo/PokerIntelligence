@@ -6406,6 +6406,20 @@ actor Recorder {
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
         try Data(text.utf8).write(to: live, options: .atomic)
+        // Optional, read-only projection of the sole Recorder's committed hand.
+        // Never replaces the legacy current_hand.txt until separately accepted.
+        if let shadowPath = ProcessInfo.processInfo.environment["PI_NATIVE_CURRENT_HAND_SHADOW_PATH"] {
+            let shadowURL = URL(fileURLWithPath: shadowPath)
+            let fm = FileManager.default
+            let parent = shadowURL.deletingLastPathComponent()
+            guard shadowPath.hasPrefix("/"),
+                  shadowURL.lastPathComponent == "native_current_hand.txt",
+                  !shadowPath.contains("/../"),
+                  (try? fm.attributesOfItem(atPath: parent.path)[.type]) as? FileAttributeType == .typeDirectory,
+                  (try? fm.attributesOfItem(atPath: shadowURL.path)[.type]) as? FileAttributeType != .typeSymbolicLink
+            else { throw Problem("PI_NATIVE_SHADOW_PATH_REJECTED") }
+            try Data(committedCurrentHand.utf8).write(to: shadowURL, options: .atomic)
+        }
         try json(["session": session, "status": message, "captured": frames.count, "analyzed": cursor,
             "pending": frames.count-cursor, "api_calls": calls, "inflight": inflight,
             "reserved_through": reservedUntil, "parallel_inflight": parallelInFlight,

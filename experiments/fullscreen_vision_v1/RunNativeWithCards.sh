@@ -5,7 +5,7 @@ pi_run_native_with_cards() {
     local worker_source="$root/experiments/fullscreen_vision_v1/NativeCardScheduler.swift"
     local build="$root/runtime/build/pi_native_auto_cards_v1"
     local recorder="$build/NativeRecorder" worker="$build/NativeCardScheduler"
-    local expected_recorder_sha="140dcbba7509b32a98090c67df4a6f1ea504333e95c7a5dcf73c6a14c6e065d1"
+    local expected_recorder_sha="58bd08686b3cc3fdbdd2e2300645385037b3ccabe4c5ec521803b0ed1e1d2bba"
     local expected_worker_sha="e4e3eb9cd8141ce87f68b645daf2a377d32c75eb5f1b9e59b9fb6c3cbcda3077"
     local actual session host_pid card_pid logs_pid host_rc card_rc before after
     actual=$(/usr/bin/shasum -a 256 "$recorder_source") || return 3
@@ -31,6 +31,15 @@ pi_run_native_with_cards() {
     if /usr/bin/pgrep -fl 'PokerIntelligenceEngine|PokerIntelligenceNativeHost|PokerIntelligenceLiveApp|NativeCandidate|NativeCardScheduler|FullScreenVision'; then
         echo 'STOP: ANOTHER_OBSERVER_RUNNING'; return 3
     fi
+    /bin/mkdir -p "$root/runtime/live" || return 3
+    [ ! -L "$root/runtime/live" ] && [ ! -L "$root/runtime/live/native_current_hand.txt" ] || {
+        echo 'STOP: SHADOW_DESTINATION_IS_A_SYMLINK'; return 3;
+    }
+    local shadow_lock="$root/runtime/live/.pi_native_shadow_owner.lock"
+    /bin/mkdir "$shadow_lock" 2>/dev/null || {
+        echo 'STOP: ANOTHER_NATIVE_SHADOW_OWNER_OR_STALE_LOCK'; return 3;
+    }
+    trap '/bin/rmdir "$shadow_lock" 2>/dev/null || true' EXIT
     echo 'ACR MUST BE OPEN WITH ONE VISIBLE NO-LIMIT HOLD-EM TABLE'
     echo 'ONE NATIVE RECORDER + ONE CARD-ONLY WORKER; PYTHON IS NOT USED'
     echo 'CAPTURE 180–360s; MAXIMUM 12 BILLABLE CARD API REQUESTS'
@@ -40,7 +49,7 @@ pi_run_native_with_cards() {
     : > "$session/host.log"
     : > "$session/scheduler.log"
     echo "SESSION: $session"
-    PI_CARD_API_RECEIPTS_DIRECTORY="$session" "$recorder" --local-hand-aware "$session" > "$session/host.log" 2>&1 &
+    PI_NATIVE_CURRENT_HAND_SHADOW_PATH="$root/runtime/live/native_current_hand.txt" PI_CARD_API_RECEIPTS_DIRECTORY="$session" "$recorder" --local-hand-aware "$session" > "$session/host.log" 2>&1 &
     host_pid=$!
     "$worker" --live "$session" "$root" "$host_pid" > "$session/scheduler.log" 2>&1 &
     card_pid=$!
@@ -63,7 +72,7 @@ pi_run_native_with_cards() {
         return 3
     fi
     before=$(/usr/bin/shasum -a 256 "$session/authoritative_checkpoint.json") || return 3
-    PI_CARD_API_RECEIPTS_DIRECTORY="$session" "$recorder" --pi-card-republish "$session" > "$session/final_publication.log" 2>&1 || {
+    PI_NATIVE_CURRENT_HAND_SHADOW_PATH="$root/runtime/live/native_current_hand.txt" PI_CARD_API_RECEIPTS_DIRECTORY="$session" "$recorder" --pi-card-republish "$session" > "$session/final_publication.log" 2>&1 || {
         /usr/bin/tail -n 30 "$session/final_publication.log"; return 3;
     }
     after=$(/usr/bin/shasum -a 256 "$session/authoritative_checkpoint.json") || return 3
@@ -73,6 +82,11 @@ pi_run_native_with_cards() {
     echo '===== CARD API RESULT SUMMARY ====='
     /usr/bin/grep -E '^CARD_API hand=|CARD_SCHEDULER_STOP' "$session/scheduler.log" || true
     echo 'NATIVE_LIVE_CARDS_AND_ACTIONS_COMPLETE; ACTION_CHECKPOINT_UNCHANGED'
+    [ -f "$root/runtime/live/native_current_hand.txt" ] &&
+    /usr/bin/cmp -s "$root/runtime/live/native_current_hand.txt" "$session/current_hand.txt" || {
+        echo 'STOP: SHADOW_CURRENT_HAND_NOT_IDENTICAL_TO_RECORDER'; return 3;
+    }
+    echo 'NATIVE_SHADOW_LIVE_EQUALS_RECORDER: VERIFIED'
     echo 'LEGACY_RUNTIME_LIVE_CURRENT_HAND_UNTOUCHED'
     printf 'CAPTURE_CURRENT_HAND: %s\nFINAL_REPUBLISHED_HAND: %s\nHISTORY_DIR: %s\nSESSION_DIRECTORY: %s\n' \
         "$session/current_hand.txt" "$session/live_hand.txt" "$session/history" "$session"
