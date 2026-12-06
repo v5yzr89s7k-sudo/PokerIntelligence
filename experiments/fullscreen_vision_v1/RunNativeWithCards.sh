@@ -5,7 +5,7 @@ pi_run_native_with_cards() {
     local worker_source="$root/experiments/fullscreen_vision_v1/NativeCardScheduler.swift"
     local build="$root/runtime/build/pi_native_auto_cards_v1"
     local recorder="$build/NativeRecorder" worker="$build/NativeCardScheduler"
-    local expected_recorder_sha="8ddc768d0a3f8d68c303cf6f75e83dac0482f2b828900983b41e328e44f306f7"
+    local expected_recorder_sha="140dcbba7509b32a98090c67df4a6f1ea504333e95c7a5dcf73c6a14c6e065d1"
     local expected_worker_sha="e4e3eb9cd8141ce87f68b645daf2a377d32c75eb5f1b9e59b9fb6c3cbcda3077"
     local actual session host_pid card_pid logs_pid host_rc card_rc before after
     actual=$(/usr/bin/shasum -a 256 "$recorder_source") || return 3

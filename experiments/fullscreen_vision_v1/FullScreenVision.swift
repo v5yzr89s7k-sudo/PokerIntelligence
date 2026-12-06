@@ -2928,6 +2928,510 @@ func namedCardWagerContribution(
 import Foundation
 // A river all-in is an observed physical action, not a pot/raise-to claim.
 // All original images, the prior named card proof, and button evidence must agree.
+import Foundation
+
+func certifiedRiverEliminationSettlement(
+    actions: [LocalActionCandidate],
+    committed: [Event],
+    ocr: [LocalOCRFrame],
+    boards: [LocalBoardObservation],
+    frames: [Frame],
+    root: URL
+) -> [Event] {
+    guard ocr.count == frames.count,
+          boards.count == frames.count,
+          frames.count >= 12 else { return [] }
+
+    let locale = Locale(identifier: "en_US_POSIX")
+    let tolerance = Decimal(string: "0.01", locale: locale)!
+
+    func dec(_ text: String) -> Decimal? {
+        Decimal(string: text, locale: locale)
+    }
+
+    func near(_ a: LocalOCRLine, _ c: LocalActionCandidate) -> Bool {
+        abs(a.x-c.x) < 0.024 && abs(a.y-c.y) < 0.027
+    }
+
+    func original(_ f: Int, hand: String) -> Bool {
+        guard f >= 1, f <= frames.count else { return false }
+
+        let i=f-1
+        let frame=frames[i]
+        let row=ocr[i]
+        let board=boards[i]
+
+        guard frame.id == f,
+              frame.file == String(format: "frames/%06d.jpg", f),
+              frame.width == 3456 && frame.height == 2234,
+              row.frame == f,
+              row.capture.error == nil,
+              currentLocalHand(row.capture) == hand,
+              board.frame == f,
+              board.hand == hand,
+              board.sourceFingerprint == row.sourceFingerprint,
+              let bytes = try? Data(
+                  contentsOf: root.appendingPathComponent(frame.file)
+              )
+        else { return false }
+
+        return frameFingerprint(bytes) == row.sourceFingerprint
+    }
+
+    func exactSeat(
+        _ f: Int,
+        candidate: LocalActionCandidate,
+        text: String,
+        label: Bool = false
+    ) -> Bool {
+        guard original(f, hand: candidate.hand) else { return false }
+
+        let lines=ocr[f-1].capture.lines.filter {
+            $0.confidence >= 0.8
+        }
+
+        if label {
+            return lines.filter {
+                near($0,candidate) &&
+                completedActionLabel($0.text) == "ALL-IN"
+            }.count == 1
+        }
+
+        return lines.filter {
+            near($0,candidate) &&
+            $0.text.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ) == text
+        }.count == 1
+    }
+
+    func stackAt(
+        _ f: Int,
+        candidate: LocalActionCandidate,
+        value: Decimal
+    ) -> Bool {
+        guard original(f,hand:candidate.hand) else { return false }
+
+        let lines=ocr[f-1].capture.lines.filter { line in
+            line.confidence >= 0.8 &&
+            abs(line.x-candidate.x) < 0.025 &&
+            candidate.y-line.y > 0.025 &&
+            candidate.y-line.y < 0.065 &&
+            line.text.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ).range(
+                of: #"^[0-9]+(?:\.[0-9]{1,2})?\s*BB$"#,
+                options: .regularExpression
+            ) != nil
+        }
+
+        guard lines.count == 1 else { return false }
+
+        let text=lines[0].text.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+
+        guard let x=dec(
+            String(text.dropLast(2)).trimmingCharacters(
+                in: .whitespaces
+            )
+        ) else { return false }
+
+        return x == value
+    }
+
+    func numericLine(_ f:Int, pattern:String) -> Decimal? {
+        guard f >= 1,
+              f <= ocr.count,
+              let regex=try? NSRegularExpression(
+                  pattern: pattern,
+                  options: [.caseInsensitive]
+              )
+        else { return nil }
+
+        var values=[Decimal]()
+
+        for line in ocr[f-1].capture.lines
+        where line.confidence >= 0.8 {
+            let text=line.text.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+
+            guard let m=regex.firstMatch(
+                in: text,
+                range: NSRange(text.startIndex...,in:text)
+            ),
+            let r=Range(m.range(at:1),in:text),
+            let x=dec(
+                String(text[r]).replacingOccurrences(
+                    of: ",", with: "."
+                )
+            ) else { continue }
+
+            values.append(x)
+        }
+
+        return values.count == 1 ? values[0] : nil
+    }
+
+    func centsNear(_ x:Decimal,_ y:Decimal)->Bool {
+        (x >= y ? x-y : y-x) <= tolerance
+    }
+
+    var result=[Event]()
+
+    let allIns=actions.filter {
+        $0.overlay == "ALL-IN" &&
+        !$0.sameFrameOrderUnknown &&
+        $0.labelConfidence >= 0.8
+    }
+
+    for first in allIns {
+        let hand=first.hand
+        let f=first.frame
+
+        guard f >= 4,
+              f+2 < frames.count,
+              !committed.contains(where:{
+                  $0.kind == "result" && $0.hand == hand
+              }),
+              actions.filter({
+                  $0.hand == hand && $0.frame == f
+              }).count == 1,
+              first.beforeFrame == f-1,
+              let firstDebit=dec(first.beforeStackBB),
+              firstDebit > 0,
+              first.afterStackBB == "0",
+              first.observedStackDeltaBB ==
+                  "-" + String(describing:firstDebit),
+              let displayed=first.displayedWager,
+              displayed.confidence >= 0.8,
+              displayed.priorDisplayedWagerBB == nil,
+              let raised=dec(displayed.amountBB),
+              centsNear(raised,firstDebit),
+              !committed.contains(where:{
+                  $0.kind == "action" &&
+                  $0.hand == hand &&
+                  (
+                      $0.text == "\(first.player) folds." ||
+                      $0.text.hasPrefix(
+                          "\(first.player) goes all-in"
+                      )
+                  )
+              }),
+              (f-2...f+2).allSatisfy({
+                  original($0,hand:hand) &&
+                  boards[$0-1].visibleBoardCount == 5
+              }),
+              exactSeat(f-2,candidate:first,text:first.player),
+              exactSeat(f-1,candidate:first,text:first.player),
+              !exactSeat(
+                  f-1,candidate:first,text:"ALL-IN",label:true
+              ),
+              (f...f+2).allSatisfy({
+                  exactSeat(
+                      $0,candidate:first,text:"ALL-IN",label:true
+                  ) &&
+                  stackAt($0,candidate:first,value:0)
+              }),
+              stackAt(f-1,candidate:first,value:firstDebit),
+              first.beforeFingerprint ==
+                  ocr[f-2].sourceFingerprint,
+              first.currentFingerprint ==
+                  ocr[f-1].sourceFingerprint
+        else { continue }
+
+        let secondCandidates=allIns.filter {
+            $0.hand == hand &&
+            $0.player != first.player &&
+            $0.frame > f+2 &&
+            $0.frame < f+40
+        }
+
+        guard secondCandidates.count == 1,
+              let second=secondCandidates.first
+        else { continue }
+
+        let g=second.frame
+
+        guard g >= f+3,
+              g+12 < frames.count,
+              actions.filter({
+                  $0.hand == hand && $0.frame == g
+              }).count == 1,
+              second.beforeFrame == g-1,
+              let secondDebit=dec(second.beforeStackBB),
+              secondDebit > 0,
+              second.afterStackBB == "0",
+              second.observedStackDeltaBB ==
+                  "-" + String(describing:secondDebit),
+              !committed.contains(where:{
+                  $0.hand == hand &&
+                  $0.kind == "action" &&
+                  (
+                      $0.text == "\(second.player) folds." ||
+                      $0.text.hasPrefix(
+                          "\(second.player) goes all-in"
+                      )
+                  )
+              }),
+              (g-2...g+2).allSatisfy({
+                  original($0,hand:hand)
+              }),
+              [g-2,g-1,g+1,g+2].allSatisfy({
+                  boards[$0-1].visibleBoardCount == 5
+              }),
+              [0,5].contains(
+                  boards[g-1].visibleBoardCount
+              ),
+              exactSeat(
+                  g-2,candidate:second,text:second.player
+              ),
+              exactSeat(
+                  g-1,candidate:second,text:second.player
+              ),
+              (g...g+2).allSatisfy({
+                  exactSeat(
+                      $0,candidate:second,
+                      text:"ALL-IN",label:true
+                  ) &&
+                  stackAt(
+                      $0,candidate:second,value:0
+                  )
+              }),
+              stackAt(
+                  g-1,candidate:second,value:secondDebit
+              ),
+              second.beforeFingerprint ==
+                  ocr[g-2].sourceFingerprint,
+              second.currentFingerprint ==
+                  ocr[g-1].sourceFingerprint
+        else { continue }
+
+        let street=committed.filter {
+            $0.hand == hand &&
+            $0.kind == "street_visibility" &&
+            $0.frame < f &&
+            $0.text.hasPrefix("RIVER visible")
+        }
+
+        guard street.count == 1,
+              let river=street.first,
+              river.frame >= 3,
+              original(river.frame,hand:hand),
+              boards[river.frame-1].visibleBoardCount == 5,
+              let potBefore=numericLine(
+                  river.frame,
+                  pattern: #"^Pot\s+([0-9]+(?:[.,][0-9]{1,2})?)\s*BB\b"#
+              )
+        else { continue }
+
+        let bets=actions.filter {
+            $0.hand == hand &&
+            $0.player == second.player &&
+            $0.overlay == "BET" &&
+            $0.frame > river.frame &&
+            $0.frame < f
+        }
+
+        guard bets.count == 1,
+              let bet=bets.first,
+              bet.beforeFrame == bet.frame-1,
+              let bettorBefore=dec(bet.beforeStackBB),
+              let bettorAfterText=bet.afterStackBB,
+              let bettorAfter=dec(bettorAfterText),
+              let wager=bet.displayedWager,
+              wager.confidence >= 0.8,
+              let firstBet=dec(wager.amountBB),
+              firstBet > 0,
+              centsNear(
+                  bettorBefore-bettorAfter,firstBet
+              ),
+              centsNear(bettorAfter,secondDebit),
+              committed.filter({
+                  $0.hand == hand &&
+                  $0.kind == "action" &&
+                  $0.frame == bet.frame &&
+                  $0.text.hasPrefix(
+                      "\(second.player) bets"
+                  )
+              }).count == 1,
+              !committed.contains(where:{
+                  $0.hand == hand &&
+                  $0.kind == "action" &&
+                  $0.frame > bet.frame &&
+                  $0.frame <= g+2
+              }),
+              !actions.contains(where:{
+                  $0.hand == hand &&
+                  $0.frame > bet.frame &&
+                  $0.frame < g &&
+                  Set(
+                      ["BET","RAISE","CALL","ALL-IN"]
+                  ).contains($0.overlay) &&
+                  $0.frame != f
+              })
+        else { continue }
+
+        let effective=firstBet+secondDebit
+        let refund=firstDebit-effective
+        let contested=potBefore+effective+effective
+        let finalBalance=contested+refund
+
+        guard effective > 0,
+              refund > 0,
+              contested > 0,
+              finalBalance > contested,
+              centsNear(firstDebit,raised)
+        else { continue }
+
+        let settlements=(g+3...g+12).filter { n in
+            guard original(n,hand:hand),
+                  boards[n-1].visibleBoardCount == 5,
+                  let total=numericLine(
+                      n,
+                      pattern: #"^Total\s*:\s*([0-9]+(?:[.,][0-9]{1,2})?)\s*BB\b"#
+                  ),
+                  centsNear(total,contested),
+                  stackAt(
+                      n,candidate:first,value:finalBalance
+                  ),
+                  stackAt(
+                      n,candidate:second,value:0
+                  ),
+                  exactSeat(
+                      n,candidate:first,text:first.player
+                  ),
+                  exactSeat(
+                      n,candidate:second,text:second.player
+                  )
+            else { return false }
+
+            return true
+        }
+
+        guard settlements.count >= 1,
+              let payoffFrame=settlements.first
+        else { continue }
+
+        let possibleEliminations=(
+            payoffFrame+1...min(
+                payoffFrame+8,frames.count-1
+            )
+        ).filter { n in
+            original(n,hand:hand) &&
+            ocr[n-1].capture.lines.contains { l in
+                l.confidence >= 0.8 &&
+                l.text.range(
+                    of: #"finished this tournament in\s+[0-9]+(?:st|nd|rd|th)\s+place"#,
+                    options: [
+                        .regularExpression,
+                        .caseInsensitive
+                    ]
+                ) != nil
+            }
+        }
+
+        guard let elimination = possibleEliminations.first(where: { candidate in
+            let nextFrame = candidate + 1
+
+            guard nextFrame + 1 <= frames.count,
+                  let nextHand = currentLocalHand(
+                      ocr[nextFrame-1].capture
+                  ),
+                  nextHand != hand,
+                  boards[nextFrame-1].hand == nextHand,
+                  boards[nextFrame-1].visibleBoardCount == 0,
+                  original(nextFrame, hand: nextHand),
+                  original(nextFrame+1, hand: nextHand),
+                  boards[nextFrame].visibleBoardCount == 0
+            else { return false }
+
+            return true
+        }),
+              !committed.contains(where:{
+                  $0.hand == hand &&
+                  $0.frame > bet.frame &&
+                  $0.frame <= elimination &&
+                  $0.kind == "result"
+              })
+        else { continue }
+
+        let proofFrames=Array(Set(
+            [river.frame,bet.beforeFrame,bet.frame] +
+            Array(f-2...f+2) +
+            Array(g-2...g+2) +
+            [payoffFrame,elimination,elimination+1,elimination+2]
+        )).sorted()
+
+        let fingerprints=proofFrames.map {
+            "\($0):\(ocr[$0-1].sourceFingerprint)"
+        }.joined(separator:",")
+
+        let prelude =
+            "RIVER_SETTLEMENT_PHYSICAL_AND_NUMERIC_CERTIFIED; " +
+            "river_frame=\(river.frame); " +
+            "first_allin_frame=\(f); " +
+            "response_allin_frame=\(g); " +
+            "settlement_frame=\(payoffFrame); " +
+            "elimination_frame=\(elimination); " +
+            "next_hand_frame=\(elimination+1); " +
+            "prior_pot=\(potBefore) BB; " +
+            "matched_river_contribution=\(effective) BB; " +
+            "uncalled_return=\(refund) BB; " +
+            "contested_pot=\(contested) BB; " +
+            "final_winner_stack=\(finalBalance) BB; " +
+            "dealer_icon_NOT_CERTIFIED; " +
+            "WINNER_overlay_NOT_OBSERVED; " +
+            "original_frames=\(fingerprints)"
+
+        result.append(
+            Event(
+                frame:f+2,
+                hand:hand,
+                kind:"action",
+                basis:"inferred",
+                text:"\(first.player) goes all-in (displayed wager \(raised) BB; matched amount/raise-to not independently certified).",
+                evidence:prelude +
+                    "; actor=\(first.player); " +
+                    "physical_overlay_frame=\(f); " +
+                    "confirmation_frame=\(f+2)"
+            )
+        )
+
+        result.append(
+            Event(
+                frame:g+2,
+                hand:hand,
+                kind:"action",
+                basis:"inferred",
+                text:"\(second.player) calls all-in (additional stack debit \(secondDebit) BB; river contribution \(effective) BB; effective matched amount inferred).",
+                evidence:prelude +
+                    "; actor=\(second.player); " +
+                    "physical_overlay_frame=\(g); " +
+                    "confirmation_frame=\(g+2)"
+            )
+        )
+
+        result.append(
+            Event(
+                frame:elimination,
+                hand:hand,
+                kind:"result",
+                basis:"inferred",
+                text:"\(first.player) wins contested pot (\(contested) BB inferred); \(refund) BB unmatched return; \(second.player) eliminated; WINNER overlay unobserved.",
+                evidence:prelude +
+                    "; settlement=STACK_POT_ELIMINATION_ARITHMETIC; " +
+                    "exact_payout_NOT_INDEPENDENTLY_OBSERVED"
+            )
+        )
+    }
+
+    return result.sorted {
+        $0.frame < $1.frame
+    }
+}
+
 func verifiedRiverAllIns(
     actions:[LocalActionCandidate], ocr:[LocalOCRFrame],
     boards:[LocalBoardObservation], cards:[FrameCardPairs],
@@ -6011,6 +6515,10 @@ actor Recorder {
             visuals:verifiedVisualButtons,committed:events,root:directory,
             memberships:independentSeatEvidence?.seats ?? []
         ).filter {$0.frame >= first && $0.frame <= last}
+        let settlementAllIns = certifiedRiverEliminationSettlement(
+            actions:localActions,committed:events,ocr:localOCR,
+            boards:localBoard,frames:frames,root:directory
+        ).filter { $0.frame >= first && $0.frame <= last }
         let fiveFrameAllIns = verifiedFiveFrameAllIns(
             actions:localActions,
             ocr:localOCR,
@@ -6106,7 +6614,7 @@ actor Recorder {
                 )
             }
 
-        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds).sorted { a,b in
+        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + settlementAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds).sorted { a,b in
             if a.frame != b.frame { return a.frame < b.frame }
             if a.kind == "action" && b.kind == "action" &&
                 a.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") &&
