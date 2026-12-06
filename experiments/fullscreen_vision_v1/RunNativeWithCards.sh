@@ -39,7 +39,7 @@ pi_run_native_with_cards() {
     /bin/mkdir "$shadow_lock" 2>/dev/null || {
         echo 'STOP: ANOTHER_NATIVE_SHADOW_OWNER_OR_STALE_LOCK'; return 3;
     }
-    trap '/bin/rmdir "$shadow_lock" 2>/dev/null || true' EXIT
+    trap "/bin/rmdir \"${shadow_lock}\" 2>/dev/null || true" EXIT
     echo 'ACR MUST BE OPEN WITH ONE VISIBLE NO-LIMIT HOLD-EM TABLE'
     echo 'ONE NATIVE RECORDER + ONE CARD-ONLY WORKER; PYTHON IS NOT USED'
     echo 'CAPTURE 180–360s; MAXIMUM 12 BILLABLE CARD API REQUESTS'
