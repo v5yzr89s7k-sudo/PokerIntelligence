@@ -339,6 +339,149 @@ func foldEpisodesAreUnique(_ events: [Event]) -> Bool {
     ).suppressed.isEmpty
 }
 
+// A later readable name can explain a previously accepted anonymous fold.
+// Preserve the first accepted Event; suppress only a second claim for the
+// same certified physical execution. No event, hand or name is rewritten.
+// This narrow bridge covers the two evidence routes observed in the 369-frame
+// recording. It does not certify new actions or merge seats by player name.
+private func sameCertifiedPhysicalFoldAlias(
+    _ first: Event, _ second: Event,
+    seats: [PhysicalSeatMembership], ocr: [LocalOCRFrame]
+) -> Bool {
+    let physical: Event, recovered: Event
+    if first.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ") &&
+        second.evidence.hasPrefix("OPENING_PREFLOP_FOLD_RECONCILED; ") {
+        physical = first; recovered = second
+    } else if second.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ") &&
+        first.evidence.hasPrefix("OPENING_PREFLOP_FOLD_RECONCILED; ") {
+        physical = second; recovered = first
+    } else { return false }
+    guard physical.kind == "action", physical.basis == "inferred",
+          recovered.kind == "action", recovered.basis == "inferred",
+          physical.hand == recovered.hand, !physical.hand.isEmpty,
+          let named = canonicalFoldIdentity(recovered) else { return false }
+
+    func field(_ event: Event, _ prefix: String) -> String? {
+        let values = event.evidence.split(separator:";").map {
+            $0.trimmingCharacters(in:.whitespacesAndNewlines)
+        }.filter { $0.hasPrefix(prefix) }
+        guard values.count == 1 else { return nil }
+        return String(values[0].dropFirst(prefix.count))
+    }
+    func integerList(_ value: String?) -> [Int]? {
+        guard let value = value, !value.isEmpty else { return nil }
+        let parts = value.split(separator:",",omittingEmptySubsequences:false)
+        let numbers = parts.compactMap {
+            Int($0.trimmingCharacters(in:.whitespacesAndNewlines))
+        }
+        return parts.count == numbers.count ? numbers : nil
+    }
+    guard let seatID = field(physical,"physical_seat_id="),
+          field(physical,"actor=") == "UNKNOWN_" + seatID,
+          physical.text == "UNKNOWN_" + seatID + " folds.",
+          field(physical,"identity=") == "NAME_UNRESOLVED",
+          field(physical,"execution=") == "EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS",
+          let actionFrame = field(physical,"physical_action_frame=").flatMap({ Int($0) }),
+          actionFrame > 1,
+          field(physical,"first_missing_cards_frame=").flatMap({ Int($0) }) == actionFrame,
+          field(physical,"confirmation_frame=").flatMap({ Int($0) }) == physical.frame,
+          physical.frame >= actionFrame + 2,
+          field(recovered,"physical_action_interval=") == "\(actionFrame-1)->\(actionFrame)",
+          field(recovered,"confirmation_frame=").flatMap({ Int($0) }) == recovered.frame,
+          let nameText = field(recovered,"delayed_name_frames="),
+          nameText.hasPrefix("["), nameText.hasSuffix("]"),
+          let nameFrames = integerList(String(nameText.dropFirst().dropLast())),
+          nameFrames.count == 2, nameFrames[0] > actionFrame,
+          nameFrames[1] == nameFrames[0] + 1,
+          nameFrames[1] <= recovered.frame, physical.frame < nameFrames[1],
+          let blindFrames = integerList(field(recovered,"blind_ring_frames=")),
+          blindFrames.count == 2,
+          blindFrames[0] > actionFrame, blindFrames[1] >= blindFrames[0],
+          blindFrames[1] <= recovered.frame,
+          field(recovered,"first_preflop_actor_after_big_blind=") == named.player
+    else { return false }
+
+    // The stable physical track, including its generation, links the later
+    // name to this exact earlier execution. Another hand/seat/occupant cannot
+    // supply that identity even when the execution frame number matches.
+    let matchingSeats = seats.filter {
+        $0.hand == physical.hand && $0.physicalSeatID == seatID
+    }
+    guard matchingSeats.count == 1, let seat = matchingSeats.first,
+          seat.dealtIn, seat.foldActionFrame == actionFrame,
+          seat.player == named.player, seat.nameSourceFrames == nameFrames,
+          let firstCard = seat.firstCardFrame, firstCard < actionFrame,
+          seat.lastCardFrame == actionFrame - 1
+    else { return false }
+
+    let recoveredFrames = [actionFrame-1,actionFrame,actionFrame+1] + nameFrames + blindFrames
+    guard let recoveredProof = field(recovered,"original fingerprints: "),
+          let physicalProof = field(physical,"original_fingerprints="),
+          let physicalFrames = integerList(field(physical,"original_frames=")),
+          Set(physicalFrames).count == physicalFrames.count,
+          physicalFrames.allSatisfy({ $0 > 0 && $0 <= physical.frame })
+    else { return false }
+    let recoveredFingerprints = recoveredProof.split(separator:",",omittingEmptySubsequences:false).map(String.init)
+    var physicalFingerprints = [Int:String]()
+    for item in physicalProof.split(separator:",",omittingEmptySubsequences:false) {
+        let parts = item.split(separator:":",maxSplits:1,omittingEmptySubsequences:false)
+        guard parts.count == 2, let frame = Int(parts[0]),
+              physicalFingerprints[frame] == nil else { return false }
+        physicalFingerprints[frame] = String(parts[1])
+    }
+    guard Set(physicalFingerprints.keys) == Set(physicalFrames),
+          recoveredFingerprints.count == recoveredFrames.count else { return false }
+    func owned(_ frame: Int, _ fingerprint: String) -> Bool {
+        guard frame > 0, frame <= ocr.count, fingerprint.hasPrefix("sha256:"),
+              fingerprint.count == 71 else { return false }
+        let row = ocr[frame-1]
+        return row.frame == frame && row.capture.error == nil &&
+            currentLocalHand(row.capture) == physical.hand &&
+            row.sourceFingerprint == fingerprint
+    }
+    guard zip(recoveredFrames,recoveredFingerprints).allSatisfy({ owned($0.0,$0.1) }),
+          physicalFingerprints.allSatisfy({ owned($0.key,$0.value) }),
+          (actionFrame-1...actionFrame+1).allSatisfy({
+              physicalFingerprints[$0] == ocr[$0-1].sourceFingerprint
+          }) else { return false }
+
+    // Confirm the named plate and the explicit FOLD are at the physical
+    // track's location, with the same positional tolerance as that tracker.
+    func plate(_ frame: Int, named expected: String?) -> Bool {
+        let lines = ocr[frame-1].capture.lines.filter {
+            $0.confidence >= 0.8 && abs($0.x-seat.x) < 0.030 &&
+            abs($0.y-seat.y) < 0.025 &&
+            (expected == nil ? ["FOLD","FOLDR"].contains(physicalSeatLabel($0.text)) : $0.text == expected!)
+        }
+        return lines.count == 1
+    }
+    return plate(actionFrame,named:nil) && nameFrames.allSatisfy {
+        plate($0,named:named.player)
+    }
+}
+
+func physicalSeatFoldAliasesWithoutRepeats(
+    _ incoming: [Event], after prior: [Event],
+    seats: [PhysicalSeatMembership], ocr: [LocalOCRFrame], cards: [FrameCardPairs] = []
+) -> (accepted: [Event], suppressed: [Event]) {
+    guard !seats.isEmpty, !ocr.isEmpty else { return (incoming,[]) }
+    var accepted = [Event](), suppressed = [Event]()
+    // Prior events are immutable. The first proposal accepted in this batch
+    // also owns its execution; its later alias cannot create another action.
+    for event in incoming {
+        if (prior + accepted).contains(where: {
+            sameCertifiedPhysicalFoldAlias($0,event,seats:seats,ocr:ocr) ||
+                sameUnresolvedNumericSeatFoldAlias($0,event,seats:seats,ocr:ocr,cards:cards)
+        }) {
+            suppressed.append(event)
+        } else {
+            accepted.append(event)
+        }
+    }
+    return (accepted,suppressed)
+}
+
+
 // One physical ALL-IN execution may have several independent proofs.
 // Keep event identity unchanged; deduplicate only this certified execution key.
 struct CertifiedAllInExecutionKey: Hashable {
@@ -935,18 +1078,40 @@ func completedActionLabel(_ raw: String) -> String {
 
 func plausibleACRPlayerName(_ raw: String) -> Bool {
     let name = raw.trimmingCharacters(in: .whitespaces)
-    let excludedKey = name.uppercased().replacingOccurrences(of:".",with:"")
-    guard name.range(of:"^[A-Za-z0-9_.]{3,31}$",
-                     options:.regularExpression) != nil,
+    let excludedKey = name.uppercased().filter { $0.isLetter || $0.isNumber }
+    let standardLength = name.range(of:"^[A-Za-z0-9_.]{3,31}$",
+                                    options:.regularExpression) != nil
+    let multiword = name.count <= 31 && name.range(
+        of:#"^[A-Za-z][A-Za-z0-9_.]{2,}(?: [A-Za-z0-9_.]+){1,2}$"#,
+        options:.regularExpression) != nil
+    // A short lexical candidate is still subject to every existing same-hand,
+    // unique nameplate/stack, and physical-card gate at its call site.
+    // Do not admit hotkeys (F1/F2/F3), chip values (5k), or arbitrary two-character
+    // tokens by lowering the general minimum. DO is a chip-stack OCR alias in
+    // the 2026-12-08 evidence (frames 271-280), not a nameplate.
+    let excludedShortTokens: Set<String> = ["BB","SB","KO","ID","OK","DO"]
+    let shortLetters = name.count == 2 &&
+        name.range(of:"^[A-Za-z]{2}$",options:.regularExpression) != nil &&
+        !excludedShortTokens.contains(name.uppercased())
+    guard (standardLength || shortLetters || multiword),
           name.range(of:"[A-Za-z]",options:.regularExpression) != nil,
           excludedKey.range(of:"^[0-9]+BB$",
                      options:[.regularExpression,.caseInsensitive]) == nil
     else { return false }
+    // Multiword UI labels are not player identities even near chip graphics.
+    // The physical nameplate+stack+dealt-in-card gates remain mandatory.
+    let firstWord = name.uppercased().split(separator:" ").first.map(String.init) ?? ""
+    let forbiddenUILabelHeads: Set<String> = ["POT","TOTAL","POST","RAISE","CALL",
+        "FOLD","CHECK","BET","DONT","SHOW","LEAST","MOST","PRIZE","AVG",
+        "AVERAGE","CURRENT","PREVIOUS","SITTING","TIME","WINNER","DEALER"]
+    guard !name.contains(" ") || !forbiddenUILabelHeads.contains(firstWord) else { return false }
     let excluded = Set(["FOLD","FOLDR","CALL","RAISE","RAISER",
         "CHECK","BET","WIN","WINER","WINNER","KER","LER",
         "ANTE","ANTER","POSTBB","POSTSB","ALLIN","POT",
         "TOTAL","TIME","BANK","TIMEBANK","CURRENT","PREVIOUS",
-        "SHOW","SIT","SITOUT","SITTING","OUT","OPTIONS","DEALER"])
+        "SHOW","SIT","SITOUT","SITTING","OUT","OPTIONS","DEALER",
+        "RAISETO","YOURPOSITION","PRIZEPOOL","AVGSTACK","AVERAGESTACK","FIRSTPLACE",
+        "DONTSHOW","LEASTCHIPS","MOSTCHIPS"])
     return !excluded.contains(excludedKey)
 }
 
@@ -3882,6 +4047,173 @@ func verifiedFiveFrameAllIns(
 
 // Only evidence-backed local OCR transitions may enter semantic history.
 // No wager or raise-to amount is certified by the stack difference alone.
+// A simultaneous fold does not erase an independently witnessed CALL.
+// The already-observed CALL keeps its original frame and evidence; the
+// paired fold is confirmed separately. The episode retains unknown order.
+func piIndependentSameFrameCall(
+    _ candidate: LocalActionCandidate,
+    candidates: [LocalActionCandidate],
+    ocr: [LocalOCRFrame], boards: [LocalBoardObservation],
+    cards: [FrameCardPairs], frames: [Frame], root: URL
+) -> Bool {
+    let f = candidate.frame
+    guard f >= 3, f <= frames.count, f <= ocr.count,
+          f <= boards.count, f <= cards.count,
+          candidate.sameFrameOrderUnknown,
+          candidate.overlay == "CALL", candidate.labelConfidence >= 0.8,
+          boards[f-1].visibleBoardCount == 0,
+          candidate.beforeFrame == f - 1,
+          plausibleACRPlayerName(candidate.player) else { return false }
+
+    let grouped = candidates.filter {
+        $0.frame == f && $0.hand == candidate.hand
+    }
+
+    guard grouped.count == 2,
+          grouped.filter({ $0.overlay == "CALL" }).count == 1,
+          grouped.filter({ $0.overlay == "FOLD" }).count == 1,
+          grouped.allSatisfy({
+              $0.sameFrameOrderUnknown &&
+              $0.labelConfidence >= 0.8 &&
+              $0.beforeFrame == f - 1 &&
+              $0.beforeFingerprint == candidate.beforeFingerprint &&
+              $0.currentFingerprint == candidate.currentFingerprint
+          }),
+          Set(grouped.map { $0.player.lowercased() }).count == 2,
+          let other = grouped.first(where: { $0.overlay == "FOLD" }),
+          plausibleACRPlayerName(other.player)
+    else { return false }
+
+    let locale = Locale(identifier: "en_US_POSIX")
+    guard let before = Decimal(
+              string:candidate.beforeStackBB,locale:locale),
+          let afterText = candidate.afterStackBB,
+          let after = Decimal(string:afterText,locale:locale),
+          before > after, after >= 0
+    else { return false }
+
+    let ids = Array((f-2)...f)
+
+    guard ids.allSatisfy({ n in
+        let row = ocr[n-1]
+        let board = boards[n-1]
+        let card = cards[n-1]
+        let frame = frames[n-1]
+
+        guard frame.id == n,
+              frame.file == String(format:"frames/%06d.jpg",n),
+              row.frame == n, board.frame == n, card.frame == n,
+              row.capture.error == nil,
+              currentLocalHand(row.capture) == candidate.hand,
+              board.hand == candidate.hand,
+              card.hand == candidate.hand,
+              row.sourceFingerprint == board.sourceFingerprint,
+              row.sourceFingerprint == card.sourceFingerprint,
+              let image = try? Data(
+                  contentsOf:root.appendingPathComponent(frame.file))
+        else { return false }
+
+        return frameFingerprint(image) == row.sourceFingerprint
+    }),
+    Set(ids.map { ocr[$0-1].sourceFingerprint }).count == 3,
+    boards[f-3].visibleBoardCount == boards[f-2].visibleBoardCount,
+    boards[f-2].visibleBoardCount == boards[f-1].visibleBoardCount,
+    !ids.contains(where: {
+        !localWinnerSignals(ocr[$0-1].capture.lines).isEmpty
+    })
+    else { return false }
+
+    func near(
+        _ line:LocalOCRLine,
+        _ c:LocalActionCandidate
+    ) -> Bool {
+        abs(line.x-c.x) < 0.030 &&
+        abs(line.y-c.y) < 0.024
+    }
+
+    func stack(
+        _ n:Int,
+        _ c:LocalActionCandidate
+    ) -> Decimal? {
+        let values = ocr[n-1].capture.lines.filter { l in
+            l.confidence >= 0.8 &&
+            abs(l.x-c.x)<0.028 &&
+            c.y-l.y>0.025 &&
+            c.y-l.y<0.065
+        }.compactMap { line -> Decimal? in
+            let label = line.text.trimmingCharacters(in:.whitespaces)
+            guard label.range(
+                of:#"^[0-9]+(?:\.[0-9]+)?\s*BB$"#,
+                options:[.regularExpression,.caseInsensitive]
+            ) != nil else { return nil }
+
+            return Decimal(
+                string:String(label.dropLast(2))
+                    .trimmingCharacters(in:.whitespaces),
+                locale:locale)
+        }
+        return values.count == 1 ? values[0] : nil
+    }
+
+    func pairCount(
+        _ n:Int,
+        _ c:LocalActionCandidate
+    ) -> Int {
+        let plate = LocalOCRLine(
+            text:c.player,confidence:1,x:c.x,y:c.y)
+
+        return (
+            cards[n-1].pairs +
+            (cards[n-1].faceUpPairs ?? [])
+        ).filter {
+            physicalCardPairAt($0,name:plate)
+        }.count
+    }
+
+    // Require independent card evidence at both physical seats.
+    guard [f-2,f-1].allSatisfy({ n in
+        let caller = ocr[n-1].capture.lines.filter {
+            $0.confidence >= 0.8 &&
+            $0.text.trimmingCharacters(in:.whitespaces) ==
+                candidate.player &&
+            near($0,candidate)
+        }
+        let folder = ocr[n-1].capture.lines.filter {
+            $0.confidence >= 0.8 &&
+            $0.text.trimmingCharacters(in:.whitespaces) ==
+                other.player &&
+            near($0,other)
+        }
+        return caller.count == 1 &&
+               folder.count == 1 &&
+               stack(n,candidate) == before &&
+               pairCount(n,candidate) == 1 &&
+               pairCount(n,other) == 1
+    }) else { return false }
+
+    let callerOverlay = ocr[f-1].capture.lines.filter {
+        $0.confidence >= 0.8 &&
+        near($0,candidate) &&
+        completedActionLabel($0.text) == "CALL"
+    }
+    let foldOverlay = ocr[f-1].capture.lines.filter {
+        $0.confidence >= 0.8 &&
+        near($0,other) &&
+        completedActionLabel($0.text) == "FOLD"
+    }
+
+    guard callerOverlay.count == 1,
+          foldOverlay.count == 1,
+          stack(f,candidate) == after,
+          pairCount(f,candidate) == 1,
+          pairCount(f,other) == 0,
+          other.afterStackBB != nil,
+          other.beforeStackBB == other.afterStackBB
+    else { return false }
+
+    return true
+}
+
 func localSemanticSupported(_ c: LocalActionCandidate) -> Bool {
     guard !c.sameFrameOrderUnknown, c.labelConfidence >= 0.8,
           let before = Decimal(string:c.beforeStackBB,
@@ -4035,6 +4367,25 @@ func winnerPrecludesNewStreet(
 }
 
 // Each actor is checked against its own original before/after images.
+// A completed action may receive its second confirmation after the next
+// street starts. Its two before images and action image must remain on one
+// street. Only one immediate, monotonic successor is allowed afterwards.
+// This checks physical observations, independently of an expected actor.
+func independentFrameGroupBoardProgressionIsCausal(_ counts: [Int]) -> Bool {
+    guard counts.count == 5 else { return false }
+    let street = counts[2]
+    guard [0,3,4,5].contains(street), counts[0] == street,
+          counts[1] == street else { return false }
+    let successor = street == 0 ? 3 : (street == 3 ? 4 : (street == 4 ? 5 : 5))
+    var prior = street
+    for observed in counts.suffix(2) {
+        guard (observed == street || observed == successor), observed >= prior
+        else { return false }
+        prior = observed
+    }
+    return true
+}
+
 // Unknown order within a capture interval never erases an executed action.
 func independentFrameGroupActions(
     actions: [LocalActionCandidate], ocr: [LocalOCRFrame],
@@ -4102,11 +4453,13 @@ func independentFrameGroupActions(
             $0.text == "\(c.player) folds." }) { continue }
         let ids = Array((f-2)...confirmed)
         let street = boards[f-1].visibleBoardCount
-        guard ids.allSatisfy({ n in
+        let boardCounts = ids.map { boards[$0-1].visibleBoardCount }
+        guard independentFrameGroupBoardProgressionIsCausal(boardCounts),
+        ids.allSatisfy({ n in
             let o = ocr[n-1], b = boards[n-1], p = cards[n-1]
             return o.frame == n && o.capture.error == nil &&
                 currentLocalHand(o.capture) == c.hand && b.frame == n && p.frame == n &&
-                b.hand == c.hand && p.hand == c.hand && b.visibleBoardCount == street &&
+                b.hand == c.hand && p.hand == c.hand &&
                 b.sourceFingerprint == o.sourceFingerprint &&
                 p.sourceFingerprint == o.sourceFingerprint && original(n)
         }), Set(ids.map { ocr[$0-1].sourceFingerprint }).count >= 3,
@@ -4172,8 +4525,11 @@ func independentFrameGroupActions(
 
         let debit = before-after
         var amountProof = "amount_verification=UNKNOWN; "
-        if ["CALL","BET","RAISE","ALL-IN"].contains(c.overlay) {
+        if ["CALL","BET","RAISE","ALL-IN"].contains(c.overlay) &&
+           boardCounts.allSatisfy({ $0 == street }) {
             // Quantities have separate evidence from action execution.
+            // A successor street may collect or replace wager displays;
+            // this continuation route certifies execution, never amounts.
             // Match the displayed street total after subtracting an observed
             // prior street wager (including a posted blind).
             let wagers = ocr[f-1].capture.lines.compactMap { line -> (LocalOCRLine,Decimal,Decimal)? in
@@ -4215,6 +4571,9 @@ func independentFrameGroupActions(
                     "normal_rounding_tolerance=0.01 BB; exact_chips_UNKNOWN; "
             }
         }
+        let streetContinuationProof = boardCounts.last == street ? "" :
+            "forward_board_continuation_after_action; action_board_count=\(street); " +
+            "confirmation_board_count=\(boards[confirmed-1].visibleBoardCount); "
         let prefix = c.overlay == "ALL-IN" ? "ALL_IN_PHYSICAL_CERTIFIED; " :
             "PHYSICAL_ACTION_BATCH_CERTIFIED; "
         let actionText = c.overlay == "ALL-IN" ?
@@ -4223,7 +4582,7 @@ func independentFrameGroupActions(
             "physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
             "within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
             "new_completed_overlay_and_own_stack_and_cards_checked; " +
-            "observed_stack=\(before)->\(after) BB; " + amountProof +
+            "observed_stack=\(before)->\(after) BB; " + amountProof + streetContinuationProof +
             (foldNoShowContinuation ? "explicit_FOLD_precedes_DONT_SHOW; " : "") +
             "original fingerprints: " + ids.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
         // Keep the canonical action text unchanged; a read-only projection
@@ -6458,7 +6817,9 @@ actor Recorder {
         let observed = localActions.filter { c in
             c.frame >= first && c.frame <= last &&
             c.frame >= 3 && c.beforeFrame == c.frame-1 &&
-            localSemanticSupported(c) &&
+            (localSemanticSupported(c) || piIndependentSameFrameCall(
+                c,candidates:localActions,ocr:localOCR,boards:localBoard,
+                cards:localCardBacks,frames:frames,root:directory)) &&
             c.currentFingerprint == localOCR[c.frame-1].sourceFingerprint &&
             c.beforeFingerprint == localOCR[c.frame-2].sourceFingerprint &&
             localOCR[c.frame-1].capture.error == nil &&
@@ -6572,6 +6933,9 @@ actor Recorder {
             actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
             frames:frames,committed:events,root:directory,
             firstConfirmation:first,lastConfirmation:last)
+        let unresolvedSeatActions = unresolvedNumericSeatActions(
+            ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,
+            committed:events,root:directory,firstConfirmation:first,lastConfirmation:last)
 
         let acceptedActions = observed.map { c in
             Event(
@@ -6628,7 +6992,7 @@ actor Recorder {
                 )
             }
 
-        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + settlementAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds).sorted { a,b in
+        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + settlementAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds + unresolvedSeatActions).sorted { a,b in
             if a.frame != b.frame { return a.frame < b.frame }
             if a.kind == "action" && b.kind == "action" &&
                 a.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") &&
@@ -6860,6 +7224,10 @@ actor Recorder {
                 actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
                 frames:frames,committed:events,root:directory,
                 firstConfirmation:id,lastConfirmation:id).contains { $0.frame == id }
+            let freshUnresolvedSeat = unresolvedNumericSeatActions(
+                ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,
+                committed:events,root:directory,firstConfirmation:id,lastConfirmation:id
+            ).contains { $0.frame == id }
 
             let freshEpisode = !unorderedActionEpisodes(localActions.filter { $0.frame == id }).isEmpty
             let recentRapidPair = localActions.contains { c in
@@ -6885,7 +7253,7 @@ actor Recorder {
                 !winnerPrecludesNewStreet(
                     $0,candidates:localCandidates,ocr:localOCR)
             }
-            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold || freshSeatFold || freshFrameGroup {
+            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold || freshSeatFold || freshFrameGroup || freshUnresolvedSeat {
                 try commitLocalOCRThrough(id)
             } else {
                 try publish()
@@ -6974,14 +7342,24 @@ actor Recorder {
             "usage": (try JSONSerialization.jsonObject(with: raw) as? [String: Any])?["usage"] ?? NSNull()]
         try recover()
         try require(!stopped, "Cannot accept evidence after recovery halt")
+        if localSemanticOnly { refreshIndependentSeatEvidence() }
+        let foldAliases = physicalSeatFoldAliasesWithoutRepeats(
+            proposedChanges, after:events,
+            seats:localSemanticOnly ? (independentSeatEvidence?.seats ?? []) : [],
+            ocr:localSemanticOnly ? localOCR : [],
+            cards:localSemanticOnly ? localCardBacks : []
+        )
         let checked = foldEpisodesWithoutRepeats(
-            proposedChanges, after: events
+            foldAliases.accepted, after: events
         )
         let allInChecked = certifiedAllInsWithoutRepeats(
             checked.accepted, after: events
         )
         let changes = allInChecked.accepted
-        let duplicateFolds = checked.suppressed
+        let duplicateFolds = checked.suppressed + foldAliases.suppressed
+        receipt["same_physical_fold_alias_claims_suppressed"] = foldAliases.suppressed.count
+        receipt["suppressed_physical_fold_alias_claims"] =
+            try JSONSerialization.jsonObject(with:encoded(foldAliases.suppressed))
         receipt["same_physical_all_in_claims_suppressed"] = allInChecked.suppressed.count
         receipt["suppressed_physical_all_in_claims"] =
             try JSONSerialization.jsonObject(with:encoded(allInChecked.suppressed))
@@ -7152,6 +7530,206 @@ func apiKey() throws -> String {
     try require(p.terminationStatus == 0 && !key.isEmpty, "Existing Keychain API key was not available. No key was logged.")
     return key
 }
+#if os(macOS)
+// PI_TEMP_EXTERNAL_1080_BRIDGE_V1
+// Experimental copy only. The physical originals remain separate.
+
+func piBridgeScale1080(_ physical: CGImage) throws -> CGImage {
+    try require(
+        physical.width == 1920 && physical.height == 1080,
+        "TEMP_ADAPTER_EXPECTS_1920x1080_NOT_\(physical.width)x\(physical.height)"
+    )
+
+    guard let context = CGContext(
+        data: nil,
+        width: 3456,
+        height: 2234,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ) else {
+        throw Problem("TEMP_ADAPTER_CONTEXT_FAILED")
+    }
+
+    context.interpolationQuality = .high
+
+    context.draw(
+        physical,
+        in: CGRect(x: 0, y: 0, width: 3456, height: 2234)
+    )
+
+    guard let result = context.makeImage(),
+          result.width == 3456,
+          result.height == 2234
+    else {
+        throw Problem("TEMP_ADAPTER_RESIZE_FAILED")
+    }
+
+    return result
+}
+
+func piBridgeJPEG(_ image: CGImage) throws -> Data {
+    let data = NSMutableData()
+
+    guard let destination = CGImageDestinationCreateWithData(
+        data as CFMutableData,
+        "public.jpeg" as CFString,
+        1,
+        nil
+    ) else {
+        throw Problem("TEMP_ADAPTER_JPEG_CREATION_FAILED")
+    }
+
+    CGImageDestinationAddImage(
+        destination,
+        image,
+        [kCGImageDestinationLossyCompressionQuality: 0.96]
+            as CFDictionary
+    )
+
+    try require(
+        CGImageDestinationFinalize(destination),
+        "TEMP_ADAPTER_JPEG_FINALIZE_FAILED"
+    )
+
+    return data as Data
+}
+
+func piBridgePreview(_ input: URL, _ output: URL) throws {
+    try FileManager.default.createDirectory(
+        at: output,
+        withIntermediateDirectories: true
+    )
+
+    var report = [
+        "PI_TEMP_EXTERNAL_1080_BRIDGE_V1",
+        "Physical source: 1920x1080",
+        "Derived capture: 3456x2234",
+        "Scale X=1.800000; Scale Y=2.068518519",
+        "Original physical images preserved separately",
+        "Experimental conversion; accuracy not certified"
+    ]
+
+    for frame in [18, 119, 173, 364] {
+        let token = String(format: "%06d", frame)
+
+        let url = input.appendingPathComponent(
+            "frames/\(token).jpg"
+        )
+
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL, nil
+        ),
+        let physical = CGImageSourceCreateImageAtIndex(
+            source, 0, nil
+        ) else {
+            throw Problem(
+                "TEMP_PREVIEW_ORIGINAL_FRAME_MISSING_\(frame)"
+            )
+        }
+
+        let converted = try piBridgeScale1080(physical)
+
+        let originalJPEG = try Data(contentsOf: url)
+        let convertedJPEG = try piBridgeJPEG(converted)
+
+        try originalJPEG.write(
+            to: output.appendingPathComponent(
+                "physical_\(token).jpg"
+            ),
+            options: .atomic
+        )
+
+        try convertedJPEG.write(
+            to: output.appendingPathComponent(
+                "converted_\(token).jpg"
+            ),
+            options: .atomic
+        )
+
+        if frame == 173,
+           let crop = converted.cropping(
+               to: CGRect(
+                   x: 1480, y: 1490,
+                   width: 590, height: 450
+               )
+           ) {
+            try piBridgeJPEG(crop).write(
+                to: output.appendingPathComponent(
+                    "hero_crop_\(token).jpg"
+                ),
+                options: .atomic
+            )
+        }
+
+        if frame == 18,
+           let crop = converted.cropping(
+               to: CGRect(
+                   x: 1030, y: 875,
+                   width: 1440, height: 555
+               )
+           ) {
+            try piBridgeJPEG(crop).write(
+                to: output.appendingPathComponent(
+                    "board_crop_\(token).jpg"
+                ),
+                options: .atomic
+            )
+        }
+
+        let ocr = readLocalFullDisplayOCR(converted)
+        let boardCount = visualBoard(image: converted).count
+        let hand = currentLocalHand(ocr) ?? "UNREADABLE"
+
+        let heroDetected = fullScreenFaceUpPairs(
+            image: converted
+        ).contains {
+            (0.49...0.56).contains($0.x) &&
+            (0.74...0.84).contains($0.y)
+        }
+
+        let line =
+            "FRAME=\(frame) raw=1920x1080 " +
+            "derived=3456x2234 " +
+            "hand=\(hand) board=\(boardCount) " +
+            "hero_face_up_eligible=\(heroDetected)"
+
+        report.append(line)
+        print("BRIDGE_PREVIEW \(line)")
+
+        let evidence: [String: Any] = [
+            "schema": "PI_TEMP_EXTERNAL_1080_BRIDGE_V1",
+            "frame": frame,
+            "physical_jpeg_sha256":
+                frameFingerprint(originalJPEG),
+            "converted_jpeg_sha256":
+                frameFingerprint(convertedJPEG),
+            "physical": "1920x1080",
+            "converted": "3456x2234",
+            "status": "DERIVED_NOT_PHYSICAL_ORIGINAL"
+        ]
+
+        try json(evidence).write(
+            to: output.appendingPathComponent(
+                "provenance_\(token).json"
+            ),
+            options: .atomic
+        )
+    }
+
+    try Data(
+        (report.joined(separator: "\n") + "\n").utf8
+    ).write(
+        to: output.appendingPathComponent(
+            "PREVIEW_REPORT.txt"
+        ),
+        options: .atomic
+    )
+
+    print("PI_TEMP_EXTERNAL_CONVERSION_PREVIEW_PASS")
+}
+#endif
 @available(macOS 14.0, *)
 func capture(_ recorder: Recorder, seconds: Double, handAware: Bool = false, operatorStop: HandWindowOperatorStop? = nil) async {
     do {
@@ -7178,6 +7756,23 @@ func capture(_ recorder: Recorder, seconds: Double, handAware: Bool = false, ope
             "title": target.title ?? "", "model": "gpt-5.4", "interval_target_s": 0.5,
             "api_detail": "original"]).write(to: recorder.directory.appendingPathComponent("capture_config.json"), options: .atomic)
         print("[CAPTURE] WHOLE display \(display.displayID): \(config.width)x\(config.height); no crops, no OCR")
+        try require(
+            config.width == 1920 && config.height == 1080,
+            "TEMP_EXTERNAL_DISPLAY_IS_NOT_1920x1080"
+        )
+
+        try FileManager.default.createDirectory(
+            at: recorder.directory.appendingPathComponent("physical_originals"),
+            withIntermediateDirectories: true
+        )
+
+        try FileManager.default.createDirectory(
+            at: recorder.directory.appendingPathComponent("conversion_manifest"),
+            withIntermediateDirectories: true
+        )
+
+        print("[TEMP_EXTERNAL] 1920x1080 -> 3456x2234; originals preserved; EXPERIMENTAL")
+        var piBridgeFrameNumber = 0
         let began=ProcessInfo.processInfo.systemUptime
         let until=began+seconds
         var gate:HandWindowGate?=handAware
@@ -7198,26 +7793,69 @@ func capture(_ recorder: Recorder, seconds: Double, handAware: Bool = false, ope
             }
             let tick = ProcessInfo.processInfo.systemUptime
             let started = Date().timeIntervalSince1970
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let physicalImage = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+
+            let image = try piBridgeScale1080(physicalImage)
             let captured = Date().timeIntervalSince1970
             let bytes = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(bytes as CFMutableData, "public.jpeg" as CFString, 1, nil) else { throw Problem("JPEG encoder unavailable.") }
             CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.97] as CFDictionary)
-            try require(CGImageDestinationFinalize(destination), "Could not encode screenshot.")
+            try require(
+                CGImageDestinationFinalize(destination),
+                "Could not encode screenshot."
+            )
+
+            piBridgeFrameNumber += 1
+            let physicalJPEG = try piBridgeJPEG(physicalImage)
+            let token = String(format: "%06d", piBridgeFrameNumber)
+
+            try physicalJPEG.write(
+                to: recorder.directory.appendingPathComponent(
+                    "physical_originals/\(token).jpg"
+                ),
+                options: .atomic
+            )
+
+            try json([
+                "schema": "PI_TEMP_EXTERNAL_1080_BRIDGE_V1",
+                "frame": piBridgeFrameNumber,
+                "physical_dimensions": "1920x1080",
+                "derived_dimensions": "3456x2234",
+                "physical_jpeg_sha256":
+                    frameFingerprint(physicalJPEG),
+                "derived_jpeg_sha256":
+                    frameFingerprint(bytes as Data),
+                "derivative_not_physical_original": true
+            ]).write(
+                to: recorder.directory.appendingPathComponent(
+                    "conversion_manifest/\(token).json"
+                ),
+                options: .atomic
+            )
             // Board pixels are processed concurrently with Apple Vision OCR.
             // Recorder receives both results under the same captured frame.
             let boardTask = Task.detached(priority:.utility) {
                 visualBoard(image:image).count
             }
             let cardTask = Task.detached(priority:.utility) {
-                (
-                    fullScreenCardBackPairs(image:image),
-                    fullScreenFaceUpPairs(image:image)
+                let audited = piAuditedLiveCardBackPairs(image:image)
+                return (
+                    audited.candidate,
+                    fullScreenFaceUpPairs(image:image),
+                    audited.baseline
                 )
             }
             let local = readLocalFullDisplayOCR(image)
             let boardCount = await boardTask.value
             let cardPairs = await cardTask.value
+
+            try piWriteRawCardPairComparison(
+                directory:recorder.directory,frame:piBridgeFrameNumber,
+                hand:currentLocalHand(local),derivedJPEG:bytes as Data,
+                physicalJPEG:physicalJPEG,candidate:cardPairs.0,baseline:cardPairs.2)
 
             try await recorder.add(bytes as Data, start: started, end: captured,
                 width: image.width, height: image.height,
@@ -9238,6 +9876,28 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 6 && CommandLine.arguments[1] == "--pi-historical-regression" {
+                try await piHistoricalFullReplay(
+                    URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[3],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[4],isDirectory:true),
+                    CommandLine.arguments[5])
+                return
+            }
+            #endif
+            #if os(macOS)
+            if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--pi-live-audit-check" {
+                try piLiveAuditCheck(URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    baselineReport:URL(fileURLWithPath:CommandLine.arguments[3]),
+                    candidateReport:URL(fileURLWithPath:CommandLine.arguments[4]))
+                return
+            }
+            if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--pi-live-audit-summary" {
+                try piLiveAuditSummary(URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true))
+                return
+            }
+            #endif
+            #if os(macOS)
             if CommandLine.arguments.count == 4 &&
                 CommandLine.arguments[1] == "--recorder-live354-replay" {
                 try await live354RecorderWagerReplay(
@@ -9324,10 +9984,36 @@ struct FullScreenVision {
                 return
             }
             #endif
+            #if os(macOS)
+            if CommandLine.arguments.count == 4 &&
+               CommandLine.arguments[1] == "--pi348-replay" {
+                try await piSpace348Replay(
+                    URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[3],isDirectory:true))
+                return
+            }
+            if CommandLine.arguments.count == 4 &&
+               CommandLine.arguments[1] == "--pi-name-audit" {
+                try piSpaceNameAudit(
+                    URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[3]))
+                return
+            }
+            #endif
             if CommandLine.arguments.contains("--self-test") { try await selfTest(); return }
             if CommandLine.arguments.contains("--parallel-self-test") { try await parallelSelfTest(); return }
             #if os(macOS)
             guard #available(macOS 14.0, *) else { throw Problem("macOS 14 or newer is required.") }
+            if CommandLine.arguments.count == 4 &&
+                CommandLine.arguments[1] == "--pi-temp-external-preview" {
+
+                try piBridgePreview(
+                    URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
+                    URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true)
+                )
+                return
+            }
+
             if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--local-ocr-replay" {
                 try await replayOriginalLocalOCR(
                     URL(fileURLWithPath: CommandLine.arguments[2]),
@@ -9418,7 +10104,8 @@ struct FullScreenVision {
             _ = NSApplication.shared
             if CommandLine.arguments.count == 3 &&
                 (CommandLine.arguments[1] == "--local-fold-20s" ||
-                 CommandLine.arguments[1] == "--local-hand-aware") {
+                 CommandLine.arguments[1] == "--local-hand-aware" ||
+                 CommandLine.arguments[1] == "--local-fixed-180s") {
 
                 let out = URL(
                     fileURLWithPath: CommandLine.arguments[2],
@@ -9447,7 +10134,9 @@ struct FullScreenVision {
                 )
 
                 print("HOST_PID=\(getpid()) ENGINE_PID=none API_REQUESTS=0")
-                if CommandLine.arguments[1] == "--local-hand-aware" {
+                if CommandLine.arguments[1] == "--local-hand-aware" ||
+                   CommandLine.arguments[1] == "--local-fixed-180s" {
+                    let piFixedDuration = CommandLine.arguments[1] == "--local-fixed-180s"
                     let request=HandWindowOperatorStop()
                     var signals=[DispatchSourceSignal]()
 
@@ -9463,14 +10152,13 @@ struct FullScreenVision {
                         signals.append(handler)
                     }
 
-                    print(
-                        "HAND_AWARE_CAPTURE min=180s " +
-                        "safety=360s; Ctrl+C requests clean stop"
-                    )
+                    print(piFixedDuration
+                        ? "FIXED_CAPTURE duration=180s; Ctrl+C requests clean stop"
+                        : "HAND_AWARE_CAPTURE min=180s safety=360s; Ctrl+C requests clean stop")
 
                     await capture(
-                        recorder,seconds:360,
-                        handAware:true,operatorStop:request
+                        recorder,seconds:piFixedDuration ? 180 : 360,
+                        handAware:!piFixedDuration,operatorStop:request
                     )
 
                     for handler in signals {
@@ -12209,15 +12897,23 @@ func outlinedDimRedBackPairs(
             x1[root] = max(x1[root],x); y1[root] = max(y1[root],y)
         }
     }
-    struct Cap { let x: Int, y: Int, w: Int, h: Int }
+    // Preserve the original outlined-cap branch. An additional branch admits
+    // near-square clipped caps only with stronger red and border evidence.
+    struct Cap {
+        let x: Int, y: Int, w: Int, h: Int
+        let nearSquare: Bool, reinforced: Bool
+    }
     let sideBand = max(1,Int(0.005*Double(w)))
     let topBand = max(1,Int(0.008*Double(h)))
     var caps = [Cap]()
     for i in 1..<count where pixels[i] > 0 {
         let x = x0[i], y = y0[i], ww = x1[i]-x+1, hh = y1[i]-y+1
+        let aspect = Double(ww)/Double(hh)
+        let originalAspect = aspect > 1.08 && aspect < 1.85
+        let nearSquare = aspect >= 1.0 && aspect <= 1.08
         guard Double(ww)>0.034*Double(w), Double(ww)<0.078*Double(w),
               Double(hh)>0.035*Double(h), Double(hh)<0.09*Double(h),
-              Double(ww)/Double(hh)>1.08, Double(ww)/Double(hh)<1.85,
+              originalAspect || nearSquare,
               Double(pixels[i])/Double(ww*hh)>0.75,
               x >= sideBand, y >= topBand, x+ww+sideBand <= w else { continue }
         var strongPixels = 0
@@ -12236,14 +12932,21 @@ func outlinedDimRedBackPairs(
         guard Double(topColumns)/Double(ww) >= 0.5,
               Double(leftRows)/Double(hh) >= 0.5,
               Double(rightRows)/Double(hh) >= 0.5 else { continue }
-        caps.append(Cap(x:x,y:y,w:ww,h:hh))
+        let reinforced = Double(strongPixels)/Double(ww*hh) >= 0.85 &&
+            Double(topColumns)/Double(ww) >= 0.60 &&
+            Double(leftRows)/Double(hh) >= 0.75 &&
+            Double(rightRows)/Double(hh) >= 0.75
+        guard !nearSquare || reinforced else { continue }
+        caps.append(Cap(x:x,y:y,w:ww,h:hh,
+            nearSquare:nearSquare,reinforced:reinforced))
     }
     var candidates = [(Int,Int)]()
     for a in caps.indices {
         for b in caps.indices where caps[b].x > caps[a].x {
             let left = caps[a], right = caps[b]
             let gap = Double(right.x-left.x-left.w)
-            guard gap >= -0.10*Double(left.w), gap <= 0.32*Double(left.w),
+            guard !left.nearSquare && !right.nearSquare,
+                  gap >= -0.10*Double(left.w), gap <= 0.32*Double(left.w),
                   abs(left.y-right.y) <= Int(0.014*Double(h)),
                   abs(left.w-right.w) < Int(0.25*Double(left.w)),
                   abs(left.h-right.h) < Int(0.30*Double(left.h)) else { continue }
@@ -12254,6 +12957,44 @@ func outlinedDimRedBackPairs(
     for (a,b) in candidates {
         guard candidates.filter({ $0.0 == a || $0.1 == a }).count == 1,
               candidates.filter({ $0.0 == b || $0.1 == b }).count == 1 else { continue }
+        let left = caps[a], right = caps[b]
+        let pair = LocalCardPair(
+            x:Double(left.x+right.x+right.w)/2/Double(w),
+            y:Double(min(left.y,right.y)+max(left.h,right.h)/2)/Double(h))
+        guard !result.contains(where:{ abs($0.x-pair.x) < 0.025 && abs($0.y-pair.y) < 0.025 })
+        else { continue }
+        result.append(pair)
+    }
+    // Strict additions are evaluated separately so they cannot invalidate
+    // original candidate uniqueness or move an existing pair's anchor.
+    func capAlreadyRepresented(_ cap: Cap) -> Bool {
+        let cx = (Double(cap.x)+Double(cap.w)/2)/Double(w)
+        let cy = (Double(cap.y)+Double(cap.h)/2)/Double(h)
+        return result.contains {
+            abs($0.x-cx) < 0.75*Double(cap.w)/Double(w) &&
+            abs($0.y-cy) < 0.025
+        }
+    }
+    var strictCandidates = [(Int,Int)]()
+    for a in caps.indices {
+        for b in caps.indices where caps[b].x > caps[a].x {
+            let left = caps[a], right = caps[b]
+            let gap = Double(right.x-left.x-left.w)
+            guard left.nearSquare || right.nearSquare,
+                  left.reinforced && right.reinforced,
+                  !capAlreadyRepresented(left), !capAlreadyRepresented(right),
+                  gap >= 0, gap <= 0.15*Double(min(left.w,right.w)),
+                  abs(left.y-right.y) <= Int(0.006*Double(h)),
+                  abs(left.w-right.w) < Int(0.15*Double(min(left.w,right.w))),
+                  abs(left.h-right.h) < Int(0.15*Double(min(left.h,right.h)))
+            else { continue }
+            strictCandidates.append((a,b))
+        }
+    }
+    for (a,b) in strictCandidates {
+        guard strictCandidates.filter({ $0.0 == a || $0.1 == a }).count == 1,
+              strictCandidates.filter({ $0.0 == b || $0.1 == b }).count == 1
+        else { continue }
         let left = caps[a], right = caps[b]
         let pair = LocalCardPair(
             x:Double(left.x+right.x+right.w)/2/Double(w),
@@ -15483,6 +16224,7 @@ func evidenceBackedDisplayFrame(_ event: Event) -> Int {
            event.evidence.contains("ALL_IN_PHYSICAL_CERTIFIED") ||
            event.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; ") ||
            event.evidence.hasPrefix("PHYSICAL_ACTION_BATCH_CERTIFIED; ") ||
+           event.evidence.hasPrefix("PHYSICAL_SEAT_ACTION_CERTIFIED; ") ||
            event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "))
     else { return event.frame }
 
@@ -17212,6 +17954,1132 @@ func verifyHeroOnlyFoldVisibility236(_ input: URL) async throws {
         "later_no_show_does_not_retract=YES " +
         "opponent_peek_assumed=NO " +
         "events=22 checkpoint=236 restart=YES api_calls=0"
+    )
+}
+#endif
+
+#if os(macOS)
+func piOriginalOutlinedDimRedBackPairs(
+    strong: [UInt8], dimMask: [UInt8], outline: [UInt8],
+    width w: Int, height h: Int, existing: [LocalCardPair]
+) -> [LocalCardPair] {
+    guard w > 0 && h > 0 && strong.count == w*h &&
+          dimMask.count == w*h && outline.count == w*h else { return existing }
+    var labels = [Int32](repeating:0,count:w*h)
+    var dsu = RedMaskDSU()
+    for y in 0..<h {
+        for x in 0..<w where dimMask[y*w+x] != 0 {
+            let i = y*w+x
+            let left: Int32 = x > 0 ? labels[i-1] : 0
+            let up: Int32 = y > 0 ? labels[i-w] : 0
+            if left == 0 && up == 0 { labels[i] = dsu.add() }
+            else if left == 0 { labels[i] = up }
+            else if up == 0 { labels[i] = left }
+            else { labels[i] = left; if left != up { dsu.merge(left,up) } }
+        }
+    }
+    let count = dsu.parents.count
+    var x0 = [Int](repeating:w,count:count), y0 = [Int](repeating:h,count:count)
+    var x1 = [Int](repeating:0,count:count), y1 = [Int](repeating:0,count:count)
+    var pixels = [Int](repeating:0,count:count)
+    for y in 0..<h {
+        for x in 0..<w where labels[y*w+x] != 0 {
+            let root = Int(dsu.find(labels[y*w+x]))
+            pixels[root] += 1
+            x0[root] = min(x0[root],x); y0[root] = min(y0[root],y)
+            x1[root] = max(x1[root],x); y1[root] = max(y1[root],y)
+        }
+    }
+    struct Cap { let x: Int, y: Int, w: Int, h: Int }
+    let sideBand = max(1,Int(0.005*Double(w)))
+    let topBand = max(1,Int(0.008*Double(h)))
+    var caps = [Cap]()
+    for i in 1..<count where pixels[i] > 0 {
+        let x = x0[i], y = y0[i], ww = x1[i]-x+1, hh = y1[i]-y+1
+        guard Double(ww)>0.034*Double(w), Double(ww)<0.078*Double(w),
+              Double(hh)>0.035*Double(h), Double(hh)<0.09*Double(h),
+              Double(ww)/Double(hh)>1.08, Double(ww)/Double(hh)<1.85,
+              Double(pixels[i])/Double(ww*hh)>0.75,
+              x >= sideBand, y >= topBand, x+ww+sideBand <= w else { continue }
+        var strongPixels = 0
+        for yy in y..<(y+hh) {
+            for xx in x..<(x+ww) where strong[yy*w+xx] != 0 { strongPixels += 1 }
+        }
+        guard Double(strongPixels)/Double(ww*hh) >= 0.45 else { continue }
+        var topColumns = 0, leftRows = 0, rightRows = 0
+        for xx in x..<(x+ww) {
+            if ((y-topBand)..<y).contains(where:{ outline[$0*w+xx] != 0 }) { topColumns += 1 }
+        }
+        for yy in y..<(y+hh) {
+            if ((x-sideBand)..<x).contains(where:{ outline[yy*w+$0] != 0 }) { leftRows += 1 }
+            if ((x+ww)..<(x+ww+sideBand)).contains(where:{ outline[yy*w+$0] != 0 }) { rightRows += 1 }
+        }
+        guard Double(topColumns)/Double(ww) >= 0.5,
+              Double(leftRows)/Double(hh) >= 0.5,
+              Double(rightRows)/Double(hh) >= 0.5 else { continue }
+        caps.append(Cap(x:x,y:y,w:ww,h:hh))
+    }
+    var candidates = [(Int,Int)]()
+    for a in caps.indices {
+        for b in caps.indices where caps[b].x > caps[a].x {
+            let left = caps[a], right = caps[b]
+            let gap = Double(right.x-left.x-left.w)
+            guard gap >= -0.10*Double(left.w), gap <= 0.32*Double(left.w),
+                  abs(left.y-right.y) <= Int(0.014*Double(h)),
+                  abs(left.w-right.w) < Int(0.25*Double(left.w)),
+                  abs(left.h-right.h) < Int(0.30*Double(left.h)) else { continue }
+            candidates.append((a,b))
+        }
+    }
+    var result = existing
+    for (a,b) in candidates {
+        guard candidates.filter({ $0.0 == a || $0.1 == a }).count == 1,
+              candidates.filter({ $0.0 == b || $0.1 == b }).count == 1 else { continue }
+        let left = caps[a], right = caps[b]
+        let pair = LocalCardPair(
+            x:Double(left.x+right.x+right.w)/2/Double(w),
+            y:Double(min(left.y,right.y)+max(left.h,right.h)/2)/Double(h))
+        guard !result.contains(where:{ abs($0.x-pair.x) < 0.025 && abs($0.y-pair.y) < 0.025 })
+        else { continue }
+        result.append(pair)
+    }
+    return result.sorted { $0.y == $1.y ? $0.x < $1.x : $0.y < $1.y }
+}
+
+func piAuditedLiveCardBackPairs(image: CGImage) -> (candidate: [LocalCardPair], baseline: [LocalCardPair]) {
+    let w = min(image.width,1152)
+    let h = max(1,Int((
+        Double(image.height)*Double(w)/Double(image.width)
+    ).rounded()))
+
+    var rgba = [UInt8](repeating:0,count:w*h*4)
+
+    let rendered = rgba.withUnsafeMutableBytes { buffer -> Bool in
+        guard let context = CGContext(
+            data:buffer.baseAddress,
+            width:w,height:h,
+            bitsPerComponent:8,
+            bytesPerRow:w*4,
+            space:CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue |
+                CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+
+        context.interpolationQuality = .high
+        context.draw(
+            image,
+            in:CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h))
+        )
+        return true
+    }
+
+    guard rendered else { return (candidate: [], baseline: []) }
+
+    var mask = [UInt8](repeating:0,count:w*h)
+    var dimMask = [UInt8](repeating:0,count:w*h)
+    var outline = [UInt8](repeating:0,count:w*h)
+
+    for i in 0..<(w*h) {
+        let r = Int(rgba[i*4])
+        let g = Int(rgba[i*4+1])
+        let b = Int(rgba[i*4+2])
+
+        if r>55 && r*100>145*g &&
+           r*100>150*b && r-g>32 {
+            mask[i] = 1
+        }
+        if r>55 && r*100>135*g && r*100>150*b && r-g>20 {
+            dimMask[i] = 1
+        }
+        let low = min(r,min(g,b)), high = max(r,max(g,b))
+        if low >= 85 && high >= 120 && high-low <= 64 { outline[i] = 1 }
+    }
+
+    let existing = fullScreenRedBackPairs(mask:mask,width:w,height:h)
+    let candidate = outlinedDimRedBackPairs(strong:mask,dimMask:dimMask,outline:outline,
+        width:w,height:h,existing:existing)
+    let baseline = piOriginalOutlinedDimRedBackPairs(strong:mask,dimMask:dimMask,outline:outline,
+        width:w,height:h,existing:existing)
+    return (candidate:candidate,baseline:baseline)
+}
+#endif
+
+#if os(macOS)
+// Diagnostic evidence only. Neither baseline detections nor this JSON writer
+// contribute observations, events, seats, cards, or actions to Recorder.
+func piWriteRawCardPairComparison(
+    directory: URL, frame: Int, hand: String?,
+    derivedJPEG: Data, physicalJPEG: Data,
+    candidate: [LocalCardPair], baseline: [LocalCardPair]
+) throws {
+    let output = directory.appendingPathComponent("raw_card_pair_comparison", isDirectory:true)
+    try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
+    let row: [String:Any] = [
+        "schema":"PI_RAW_CARD_PAIR_COMPARISON_V1",
+        "frame":frame,
+        "hand":hand.map { $0 as Any } ?? NSNull(),
+        "derived_jpeg_sha256":frameFingerprint(derivedJPEG),
+        "physical_jpeg_sha256":frameFingerprint(physicalJPEG),
+        "candidate":candidate.map { ["x":$0.x,"y":$0.y] },
+        "baseline":baseline.map { ["x":$0.x,"y":$0.y] },
+        "exactEquality":candidate == baseline
+    ]
+    try json(row).write(
+        to:output.appendingPathComponent(String(format:"%06d.json",frame)),
+        options:.atomic)
+}
+
+private struct PILiveAuditCanonicalRow: Decodable {
+    let frame: Int
+    let fed: [LocalCardPair]
+    let source_fingerprint: String
+}
+
+private struct PILiveAuditCanonicalReport: Decodable {
+    let card_pair_observations: [PILiveAuditCanonicalRow]
+    let input_frame_fingerprints: [String]
+}
+
+// Runs before any live countdown or capture. This verifies that the new
+// diagnostic path reproduces the unchanged candidate detector and the two
+// already-verified native reports on exactly the original 397 JPEG inputs.
+func piLiveAuditCheck(
+    _ input: URL, baselineReport: URL, candidateReport: URL
+) throws {
+    let baselineBytes = try Data(contentsOf:baselineReport)
+    let candidateBytes = try Data(contentsOf:candidateReport)
+    try require(
+        frameFingerprint(baselineBytes) ==
+            "sha256:d3379d50f6f754724098ade5bd5bf0c6f7f995dcab9218022414f6e820504fc0",
+        "LIVE_AUDIT_BASELINE_REPORT_HASH_MISMATCH")
+    try require(
+        frameFingerprint(candidateBytes) ==
+            "sha256:c8fb782f15ed93ed6da20da163a54f83bfcb6321981af1259f7d02d7c63fa574",
+        "LIVE_AUDIT_CANDIDATE_REPORT_HASH_MISMATCH")
+    let decoder = JSONDecoder()
+    let baseline = try decoder.decode(PILiveAuditCanonicalReport.self,from:baselineBytes)
+    let candidate = try decoder.decode(PILiveAuditCanonicalReport.self,from:candidateBytes)
+    let frames = try decoder.decode([Frame].self,
+        from:Data(contentsOf:input.appendingPathComponent("frames.json")))
+    try require(frames.count == 397 &&
+        baseline.card_pair_observations.count == 397 &&
+        candidate.card_pair_observations.count == 397 &&
+        baseline.input_frame_fingerprints.count == 397 &&
+        candidate.input_frame_fingerprints.count == 397,
+        "LIVE_AUDIT_REQUIRES_EXACT_397_FRAME_INPUTS")
+    var differences = 0, baselinePairs = 0, candidatePairs = 0
+    for n in 1...397 {
+        let frame = frames[n-1]
+        let expectedFile = String(format:"frames/%06d.jpg",n)
+        let old = baseline.card_pair_observations[n-1]
+        let current = candidate.card_pair_observations[n-1]
+        try require(frame.id == n && frame.file == expectedFile &&
+            old.frame == n && current.frame == n,
+            "LIVE_AUDIT_FRAME_ID_MISMATCH_\(n)")
+        let jpeg = input.appendingPathComponent(expectedFile)
+        let bytes = try Data(contentsOf:jpeg)
+        let fingerprint = frameFingerprint(bytes)
+        try require(fingerprint == baseline.input_frame_fingerprints[n-1] &&
+            fingerprint == candidate.input_frame_fingerprints[n-1] &&
+            fingerprint == old.source_fingerprint && fingerprint == current.source_fingerprint,
+            "LIVE_AUDIT_FRAME_FINGERPRINT_MISMATCH_\(n)")
+        guard let source = CGImageSourceCreateWithURL(jpeg as CFURL,nil),
+              let image = CGImageSourceCreateImageAtIndex(source,0,nil)
+        else { throw Problem("LIVE_AUDIT_JPEG_DECODE_FAILED_\(n)") }
+        let dual = piAuditedLiveCardBackPairs(image:image)
+        let unchangedCandidate = try fullScreenCardBackPairs(jpeg:jpeg)
+        try require(dual.candidate == unchangedCandidate,
+            "LIVE_AUDIT_CHANGED_CANDIDATE_DETECTOR_\(n)")
+        try require(dual.baseline == old.fed,
+            "LIVE_AUDIT_BASELINE_NATIVE_REPORT_MISMATCH_\(n)")
+        try require(dual.candidate == current.fed,
+            "LIVE_AUDIT_CANDIDATE_NATIVE_REPORT_MISMATCH_\(n)")
+        if dual.candidate != dual.baseline { differences += 1 }
+        baselinePairs += dual.baseline.count
+        candidatePairs += dual.candidate.count
+        if n % 50 == 0 { print("LIVE_AUDIT_CHECK_PROGRESS frames=\(n)/397") }
+    }
+    print("LIVE_AUDIT_CHECK_PASS frames=397 verified_original_hashes=397 " +
+        "candidate_matches_unchanged=397 baseline_matches_native=397 candidate_matches_native=397 " +
+        "baseline_pairs=\(baselinePairs) candidate_pairs=\(candidatePairs) " +
+        "baseline_candidate_different_frames=\(differences) api_calls=0")
+}
+// Checks saved evidence after capture without replaying or modifying Recorder.
+// A diagnostic summary is written even when an input/check fails.
+func piLiveAuditSummary(_ session: URL) throws {
+    var errors = [String](), differences = [[String:Any]](), differingFrames = [Int]()
+    var count = 0, cursor = -1, rawCount = 0, recordedCount = 0, verified = 0
+    var baselineCount = 0, candidateCount = 0
+    let decoder = JSONDecoder()
+    func object(_ relative: String) throws -> [String:Any] {
+        let value = try JSONSerialization.jsonObject(with:Data(contentsOf:session.appendingPathComponent(relative)))
+        guard let result = value as? [String:Any] else { throw Problem("RAW_AUDIT_BAD_JSON_OBJECT: \(relative)") }
+        return result
+    }
+    func pairs(_ value: Any?) throws -> [LocalCardPair] {
+        guard let array = value as? [[String:Any]] else { throw Problem("RAW_AUDIT_BAD_PAIR_ARRAY") }
+        return try decoder.decode([LocalCardPair].self,from:JSONSerialization.data(withJSONObject:array))
+    }
+    func coordinates(_ pairs: [LocalCardPair]) -> [[String:Double]] { pairs.map { ["x":$0.x,"y":$0.y] } }
+    do {
+        let frames = try decoder.decode([Frame].self,from:Data(contentsOf:session.appendingPathComponent("frames.json")))
+        let recorded = try decoder.decode([FrameCardPairs].self,from:Data(contentsOf:session.appendingPathComponent("observed_card_back_pairs.json")))
+        count = frames.count; recordedCount = recorded.count
+        cursor = (try object("authoritative_checkpoint.json")["cursor"] as? NSNumber)?.intValue ?? -1
+        let rawNames = try FileManager.default.contentsOfDirectory(atPath:session.appendingPathComponent("raw_card_pair_comparison").path)
+            .filter { $0.hasSuffix(".json") }
+        rawCount = rawNames.count
+        if count == 0 { errors.append("NO_CAPTURED_FRAMES") }
+        if cursor != count { errors.append("CHECKPOINT_CURSOR_\(cursor)_EXPECTED_\(count)") }
+        if recordedCount != count { errors.append("RECORDED_PAIR_ROWS_\(recordedCount)_EXPECTED_\(count)") }
+        let expectedNames = Set((0..<count).map { String(format:"%06d.json",$0+1) })
+        if Set(rawNames) != expectedNames { errors.append("RAW_REPORT_FRAME_SET_MISMATCH") }
+        for (index, frame) in frames.enumerated() {
+            let n = index+1, token = String(format:"%06d",index+1)
+            do {
+                try require(frame.id == n && frame.file == "frames/\(token).jpg" && index < recorded.count,
+                    "FRAME_ID_OR_RECORDED_ROW_MISMATCH")
+                let saved = recorded[index]
+                let raw = try object("raw_card_pair_comparison/\(token).json")
+                let manifest = try object("conversion_manifest/\(token).json")
+                let derived = frameFingerprint(try Data(contentsOf:session.appendingPathComponent(frame.file)))
+                let physical = frameFingerprint(try Data(contentsOf:session.appendingPathComponent("physical_originals/\(token).jpg")))
+                try require(saved.frame == n && raw["frame"] as? Int == n && manifest["frame"] as? Int == n,
+                    "EVIDENCE_FRAME_ID_MISMATCH")
+                try require(raw["schema"] as? String == "PI_RAW_CARD_PAIR_COMPARISON_V1" &&
+                    (raw["hand"] is String || raw["hand"] is NSNull) && raw["hand"] as? String == saved.hand,
+                    "AUDIT_SCHEMA_OR_HAND_MISMATCH")
+                try require(saved.sourceFingerprint == derived && raw["derived_jpeg_sha256"] as? String == derived &&
+                    manifest["derived_jpeg_sha256"] as? String == derived && raw["physical_jpeg_sha256"] as? String == physical &&
+                    manifest["physical_jpeg_sha256"] as? String == physical, "EVIDENCE_FINGERPRINT_MISMATCH")
+                let candidate = try pairs(raw["candidate"]), baseline = try pairs(raw["baseline"])
+                try require(candidate == saved.pairs && raw["exactEquality"] as? Bool == (candidate == baseline),
+                    "AUDIT_CANDIDATE_OR_EQUALITY_MISMATCH")
+                var added = candidate, removed = [LocalCardPair]()
+                for pair in baseline {
+                    if let i = added.firstIndex(of:pair) { added.remove(at:i) } else { removed.append(pair) }
+                }
+                candidateCount += candidate.count; baselineCount += baseline.count
+                if candidate != baseline {
+                    differingFrames.append(n)
+                    differences.append(["frame":n,"hand":raw["hand"] ?? NSNull(),
+                        "candidate":coordinates(candidate),"baseline":coordinates(baseline),
+                        "added":coordinates(added),"removed":coordinates(removed)])
+                }
+                try require(removed.isEmpty,"BASELINE_PAIR_REMOVED_OR_MOVED")
+                verified += 1
+            } catch { errors.append("FRAME_\(n): \(error)") }
+        }
+    } catch { errors.append("INPUT_READ_FAILED: \(error)") }
+    let summary: [String:Any] = ["schema":"PI_RAW_CARD_PAIR_AUDIT_SUMMARY_V1","passed":errors.isEmpty,
+        "frame_count":count,"checkpoint_cursor":cursor,"raw_report_count":rawCount,"recorded_pair_row_count":recordedCount,
+        "verified_frames":verified,"baseline_pair_count":baselineCount,"candidate_pair_count":candidateCount,
+        "differing_raw_frames":differingFrames,"differences":differences,"errors":errors,"api_requests_made":0]
+    try json(summary).write(to:session.appendingPathComponent("raw_pair_audit_summary.json"),options:.atomic)
+    print("LIVE_RAW_PAIR_AUDIT_SUMMARY passed=\(errors.isEmpty) frames=\(count) verified=\(verified) " +
+        "different_frames=\(differingFrames.count) errors=\(errors.count) api_requests=0")
+    try require(errors.isEmpty,"LIVE_RAW_PAIR_AUDIT_FAILED errors=\(errors.count); see raw_pair_audit_summary.json")
+}
+#endif
+
+// PI_UNRESOLVED_NUMERIC_SEAT_ACTIONS_V1
+// Independent physical-seat evidence. Numeric OCR is retained as an unresolved
+// plate token, never passed to the player-name filter or the named action stream.
+private func piUnresolvedField(_ event:Event,_ prefix:String) -> String? {
+    let values=event.evidence.split(separator:";").map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{$0.hasPrefix(prefix)}
+    return values.count==1 ? String(values[0].dropFirst(prefix.count)) : nil
+}
+private func piUnresolvedIntegers(_ raw:String?) -> [Int]? {
+    guard let raw=raw,!raw.isEmpty else{return nil}
+    let parts=raw.split(separator:",",omittingEmptySubsequences:false)
+    let numbers=parts.compactMap{Int($0.trimmingCharacters(in:.whitespacesAndNewlines))}
+    return numbers.count==parts.count ? numbers : nil
+}
+private func piUnresolvedPlate(_ capture:LocalOCRCapture,_ x:Double,_ y:Double) -> LocalOCRLine? {
+    let lines=capture.lines.filter{$0.confidence>=0.8 && abs($0.x-x)<0.018 && abs($0.y-y)<0.018}
+    return lines.count==1 ? lines[0] : nil
+}
+private func piUnresolvedStack(_ capture:LocalOCRCapture,_ plate:LocalOCRLine) -> Decimal? {
+    let values=capture.lines.compactMap{line -> Decimal? in
+        guard line.confidence>=0.8 && abs(line.x-plate.x)<0.028 && plate.y-line.y>0.025 && plate.y-line.y<0.058 else{return nil}
+        return physicalSeatNumber(line.text)
+    }
+    return values.count==1 ? values[0] : nil
+}
+private func piUnresolvedPairs(_ cards:FrameCardPairs,_ plate:LocalOCRLine) -> [LocalCardPair] {
+    (cards.pairs+(cards.faceUpPairs ?? [])).filter{physicalCardPairAt($0,name:plate)}
+}
+private func piUnresolvedUniquePair(_ capture:LocalOCRCapture,_ cards:FrameCardPairs,_ plate:LocalOCRLine) -> Bool {
+    let pairs=piUnresolvedPairs(cards,plate)
+    guard pairs.count==1 else{return false}
+    // Check ambiguity without declaring any other token to be a player name.
+    return capture.lines.filter{$0.confidence>=0.8 && piUnresolvedStack(capture,$0) != nil && physicalCardPairAt(pairs[0],name:$0)}.count==1
+}
+
+func unresolvedNumericSeatActions(
+    ocr:[LocalOCRFrame], boards:[LocalBoardObservation], cards:[FrameCardPairs],
+    frames:[Frame], committed:[Event], root:URL, firstConfirmation:Int, lastConfirmation:Int
+) -> [Event] {
+    guard ocr.count==boards.count,boards.count==cards.count,cards.count==frames.count,
+          firstConfirmation<=lastConfirmation,lastConfirmation<=frames.count,lastConfirmation>=5 else{return []}
+    let tolerance=Decimal(string:"0.01",locale:Locale(identifier:"en_US_POSIX"))!
+    func distance(_ a:Decimal,_ b:Decimal)->Decimal{a>=b ? a-b : b-a}
+    func owned(_ n:Int,_ hand:String)->Bool {
+        guard n>0,n<=frames.count else{return false}
+        let a=ocr[n-1],b=boards[n-1],c=cards[n-1]
+        return frames[n-1].id==n && a.frame==n && b.frame==n && c.frame==n && a.capture.error==nil &&
+            currentLocalHand(a.capture)==hand && b.hand==hand && c.hand==hand &&
+            a.sourceFingerprint==b.sourceFingerprint && a.sourceFingerprint==c.sourceFingerprint
+    }
+    var verified=Set<Int>()
+    func original(_ n:Int,_ hand:String)->Bool {
+        guard owned(n,hand) else{return false}
+        if verified.contains(n){return true}
+        guard frames[n-1].file==String(format:"frames/%06d.jpg",n),
+              let bytes=try? Data(contentsOf:root.appendingPathComponent(frames[n-1].file)),
+              frameFingerprint(bytes)==ocr[n-1].sourceFingerprint else{return false}
+        verified.insert(n);return true
+    }
+    var output=[Event]()
+    for confirmed in max(5,firstConfirmation)...lastConfirmation {
+        let f=confirmed-2,ids=Array((f-2)...confirmed)
+        guard let hand=currentLocalHand(ocr[f-1].capture),ids.allSatisfy({owned($0,hand)}),
+              independentFrameGroupBoardProgressionIsCausal(ids.map{boards[$0-1].visibleBoardCount}),
+              Set(ids.map{ocr[$0-1].sourceFingerprint}).count>=3,
+              ids.allSatisfy({localWinnerSignals(ocr[$0-1].capture.lines).isEmpty}) else{continue}
+        var members:[PhysicalSeatMembership]?
+        for overlay in ocr[f-1].capture.lines where overlay.confidence>=0.8 {
+            let action=completedActionLabel(overlay.text)
+            guard ["FOLD","BET","RAISE"].contains(action),
+                  let older=piUnresolvedPlate(ocr[f-3].capture,overlay.x,overlay.y),
+                  let before=piUnresolvedPlate(ocr[f-2].capture,overlay.x,overlay.y) else{continue}
+            let token=before.text.trimmingCharacters(in:.whitespaces)
+            guard token.range(of:"^[0-9]{3,31}$",options:.regularExpression) != nil,
+                  older.text.trimmingCharacters(in:.whitespaces)==token else{continue}
+            if members==nil {members=physicalSeatEvidence(ocr:Array(ocr.prefix(f-1)),board:Array(boards.prefix(f-1)),cards:Array(cards.prefix(f-1))).seats}
+            let atSeat=(members ?? []).filter{$0.hand==hand && abs($0.x-overlay.x)<0.018 && abs($0.y-overlay.y)<0.018}
+            guard atSeat.count==1,let seat=atSeat.first,seat.dealtIn,seat.player==nil,seat.nameSourceFrames.isEmpty,
+                  seat.foldActionFrame==nil,let firstCard=seat.firstCardFrame,firstCard<=f-2,firstCard>=1 else{continue}
+            let actor="UNKNOWN_"+seat.physicalSeatID
+            guard !(committed+output).contains(where:{event in
+                event.hand==hand && event.kind=="action" &&
+                    (event.text==actor+" folds." ||
+                     (piUnresolvedField(event,"physical_seat_id=")==seat.physicalSeatID &&
+                      (piUnresolvedField(event,"physical_action_frame=")==String(f) || piUnresolvedField(event,"physical_overlay_frame=")==String(f))))
+            }) else{continue}
+            // The causal member may have a sparse name-filtered track. Its own
+            // actual cards must remain continuously present before this action.
+            let prior=Array(firstCard..<f)
+            guard prior.allSatisfy({n in
+                guard owned(n,hand),localWinnerSignals(ocr[n-1].capture.lines).isEmpty,
+                      let plate=piUnresolvedPlate(ocr[n-1].capture,seat.x,seat.y),
+                      !plausibleACRPlayerName(plate.text),
+                      !["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(physicalSeatLabel(plate.text)),
+                      !noShowAtSeat(ocr[n-1].capture,plate),
+                      piUnresolvedUniquePair(ocr[n-1].capture,cards[n-1],plate) else{return false}
+                return true
+            }) else{continue}
+            var plates=[LocalOCRLine](),stacks=[Decimal](),pairs=[[LocalCardPair]]()
+            for n in ids {
+                guard let plate=piUnresolvedPlate(ocr[n-1].capture,seat.x,seat.y),
+                      let stack=piUnresolvedStack(ocr[n-1].capture,plate),stack>=0,
+                      !noShowAtSeat(ocr[n-1].capture,plate),!heroCanStillAct(ocr[n-1].capture,seat:plate) else{break}
+                plates.append(plate);stacks.append(stack);pairs.append(piUnresolvedPairs(cards[n-1],plate))
+            }
+            guard plates.count==5,stacks[1]>0,distance(stacks[0],stacks[1])<=tolerance,
+                  (2...4).allSatisfy({completedActionLabel(plates[$0].text)==action && distance(stacks[$0],stacks[2])<=tolerance}),
+                  (0...1).allSatisfy({piUnresolvedUniquePair(ocr[ids[$0]-1].capture,cards[ids[$0]-1],plates[$0])}),
+                  ids.allSatisfy({original($0,hand)}),original(firstCard,hand),
+                  original(seat.firstObservedFrame,hand) else{continue}
+            var continuing=0
+            if action=="FOLD" {
+                guard stacks[2]>0,distance(stacks[1],stacks[2])<=tolerance,
+                      pairs.suffix(3).allSatisfy({$0.isEmpty}) else{continue}
+                continuing=(members ?? []).filter{other in
+                    guard other.hand==hand,other.physicalSeatID != seat.physicalSeatID,other.dealtIn else{return false}
+                    return ids.allSatisfy{n in
+                        guard let plate=piUnresolvedPlate(ocr[n-1].capture,other.x,other.y),
+                              !["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(physicalSeatLabel(plate.text)) else{return false}
+                        return piUnresolvedUniquePair(ocr[n-1].capture,cards[n-1],plate)
+                    }
+                }.count
+                guard continuing>0 else{continue}
+            } else {
+                guard stacks[2]<stacks[1],ids.indices.allSatisfy({piUnresolvedUniquePair(ocr[ids[$0]-1].capture,cards[ids[$0]-1],plates[$0])}) else{continue}
+            }
+            let proofFrames=Array(Set(Array(firstCard...confirmed)+[seat.firstObservedFrame])).sorted()
+            guard proofFrames.allSatisfy({original($0,hand)}) else{continue}
+            let proofHashes=proofFrames.map{"\($0):\(ocr[$0-1].sourceFingerprint)"}.joined(separator:",")
+            let common="route=UNRESOLVED_NUMERIC_NAMEPLATE; observed_nameplate_token=\(token); nameplate_frames=\(f-2),\(f-1); " +
+                "canonical_name_NOT_ASSERTED; amount_verification=UNKNOWN; within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
+                "observed_stack=\(stacks[1])->\(stacks[2]) BB; membership=\(seat.membershipBasis); first_card_frame=\(firstCard); " +
+                "continuous_prior_card_frames=\(firstCard)...\(f-1); original_frames=\(proofFrames.map(String.init).joined(separator:",")); original_fingerprints=\(proofHashes)"
+            let proof:String,text:String
+            if action=="FOLD" {
+                text=actor+" folds."
+                proof="PHYSICAL_SEAT_FOLD_CERTIFIED; actor=\(actor); physical_seat_id=\(seat.physicalSeatID); " +
+                    "physical_action_frame=\(f); first_missing_cards_frame=\(f); confirmation_frame=\(confirmed); " +
+                    "execution=EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS; identity=NAME_UNRESOLVED; " +
+                    "stable_stack_tolerance_BB=0.01; other_live_physical_seats=\(continuing); "+common
+            } else {
+                text=actor+(action=="BET" ? " bets (amount unverified)." : " raises (amount unverified).")
+                proof="PHYSICAL_SEAT_ACTION_CERTIFIED; INDEPENDENT_FRAME_GROUP; actor=\(actor); physical_seat_id=\(seat.physicalSeatID); " +
+                    "action=\(action); identity=NAME_UNRESOLVED; physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
+                    "action_board_count=\(boards[f-1].visibleBoardCount); confirmation_board_count=\(boards[confirmed-1].visibleBoardCount); "+common
+            }
+            output.append(Event(frame:confirmed,hand:hand,kind:"action",basis:"inferred",text:text,evidence:proof))
+        }
+    }
+    return output.sorted{$0.frame==$1.frame ? $0.text<$1.text : $0.frame<$1.frame}
+}
+
+// Only the new unresolved-token proof may use this fallback. The existing
+// anonymous-fold alias validator remains unchanged for every older proof.
+func sameUnresolvedNumericSeatFoldAlias(
+    _ first:Event,_ second:Event,seats:[PhysicalSeatMembership],ocr:[LocalOCRFrame],cards:[FrameCardPairs]
+) -> Bool {
+    let physical:Event,recovered:Event
+    if first.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ") && piUnresolvedField(first,"route=")=="UNRESOLVED_NUMERIC_NAMEPLATE" {
+        physical=first;recovered=second
+    } else if second.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ") && piUnresolvedField(second,"route=")=="UNRESOLVED_NUMERIC_NAMEPLATE" {
+        physical=second;recovered=first
+    } else{return false}
+    guard recovered.evidence.hasPrefix("OPENING_PREFLOP_FOLD_RECONCILED; "),physical.kind=="action",physical.basis=="inferred",
+          recovered.kind=="action",recovered.basis=="inferred",physical.hand==recovered.hand,
+          let named=canonicalFoldIdentity(recovered),let id=piUnresolvedField(physical,"physical_seat_id="),
+          physical.text=="UNKNOWN_"+id+" folds.",piUnresolvedField(physical,"actor=")=="UNKNOWN_"+id,
+          piUnresolvedField(physical,"identity=")=="NAME_UNRESOLVED",
+          piUnresolvedField(physical,"execution=")=="EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS",
+          let f=piUnresolvedField(physical,"physical_action_frame=").flatMap({Int($0)}),f>=3,
+          piUnresolvedField(physical,"first_missing_cards_frame=")==String(f),
+          piUnresolvedField(physical,"confirmation_frame=")==String(f+2),physical.frame==f+2,
+          let token=piUnresolvedField(physical,"observed_nameplate_token="),token.range(of:"^[0-9]{3,31}$",options:.regularExpression) != nil,
+          piUnresolvedIntegers(piUnresolvedField(physical,"nameplate_frames="))==[f-2,f-1],
+          piUnresolvedField(recovered,"physical_action_interval=")=="\(f-1)->\(f)",
+          piUnresolvedField(recovered,"confirmation_frame=")==String(recovered.frame),
+          let rawNames=piUnresolvedField(recovered,"delayed_name_frames="),rawNames.hasPrefix("["),rawNames.hasSuffix("]"),
+          let nameFrames=piUnresolvedIntegers(String(rawNames.dropFirst().dropLast())),nameFrames.count==2,
+          nameFrames[0]>physical.frame,nameFrames[1]==nameFrames[0]+1,nameFrames[1]<=recovered.frame,
+          let blindFrames=piUnresolvedIntegers(piUnresolvedField(recovered,"blind_ring_frames=")),blindFrames.count==2,
+          blindFrames[0]>f,blindFrames[1]>=blindFrames[0],blindFrames[1]<=recovered.frame,
+          piUnresolvedField(recovered,"first_preflop_actor_after_big_blind=")==named.player else{return false}
+    let matching=seats.filter{$0.hand==physical.hand && $0.physicalSeatID==id}
+    guard matching.count==1,let seat=matching.first,seat.dealtIn,seat.player==named.player,seat.nameSourceFrames==nameFrames,
+          seat.foldActionFrame==nil || seat.foldActionFrame==f,
+          let firstCard=seat.firstCardFrame,firstCard<=f-2,
+          piUnresolvedField(physical,"first_card_frame=")==String(firstCard),
+          (seat.lastCardFrame ?? 0)<=f-1,seat.lastObservedFrame>=nameFrames[1],
+          piUnresolvedField(physical,"membership=")==seat.membershipBasis,
+          piUnresolvedField(physical,"amount_verification=")=="UNKNOWN",
+          piUnresolvedField(physical,"within_frame_order=")=="UNKNOWN",
+          let proofFrames=piUnresolvedIntegers(piUnresolvedField(physical,"original_frames=")),
+          Set(proofFrames).count==proofFrames.count,proofFrames.allSatisfy({$0>0 && $0<=physical.frame}),
+          let rawProof=piUnresolvedField(physical,"original_fingerprints="),
+          let recoveredProof=piUnresolvedField(recovered,"original fingerprints: ") else{return false}
+    var proofHashes=[Int:String]()
+    for part in rawProof.split(separator:",",omittingEmptySubsequences:false) {
+        let pair=part.split(separator:":",maxSplits:1,omittingEmptySubsequences:false)
+        guard pair.count==2,let n=Int(pair[0]),proofHashes[n]==nil else{return false}
+        proofHashes[n]=String(pair[1])
+    }
+    func owned(_ n:Int)->Bool {
+        guard n>0,n<=ocr.count,n<=cards.count else{return false}
+        let a=ocr[n-1],b=cards[n-1]
+        return a.frame==n && b.frame==n && a.capture.error==nil && currentLocalHand(a.capture)==physical.hand &&
+            b.hand==physical.hand && b.sourceFingerprint==a.sourceFingerprint &&
+            a.sourceFingerprint.hasPrefix("sha256:") && a.sourceFingerprint.count==71
+    }
+    let recoveredFrames=[f-1,f,f+1]+nameFrames+blindFrames
+    let recoveredHashes=recoveredProof.split(separator:",",omittingEmptySubsequences:false).map(String.init)
+    guard Set(proofHashes.keys)==Set(proofFrames),
+          proofFrames==Array(Set(Array(firstCard...(f+2))+[seat.firstObservedFrame])).sorted(),
+          proofFrames.allSatisfy({owned($0) && proofHashes[$0]==ocr[$0-1].sourceFingerprint}),
+          recoveredHashes.count==recoveredFrames.count,
+          zip(recoveredFrames,recoveredHashes).allSatisfy({owned($0.0) && ocr[$0.0-1].sourceFingerprint==$0.1}),
+          let opening=piUnresolvedPlate(ocr[firstCard-1].capture,seat.x,seat.y),
+          piUnresolvedUniquePair(ocr[firstCard-1].capture,cards[firstCard-1],opening),
+          let before=piUnresolvedPlate(ocr[f-2].capture,seat.x,seat.y),
+          let stack=piUnresolvedStack(ocr[f-2].capture,before),stack>0,
+          let foldPlate=piUnresolvedPlate(ocr[f-1].capture,seat.x,seat.y),
+          let foldStack=piUnresolvedStack(ocr[f-1].capture,foldPlate),
+          piUnresolvedField(physical,"observed_stack=")=="\(stack)->\(foldStack) BB" else{return false}
+    let tolerance=Decimal(string:"0.01",locale:Locale(identifier:"en_US_POSIX"))!
+    var low=stack,high=stack
+    for n in (f-2)...nameFrames[1] {
+        guard owned(n),localWinnerSignals(ocr[n-1].capture.lines).isEmpty,
+              let plate=piUnresolvedPlate(ocr[n-1].capture,seat.x,seat.y),
+              let value=piUnresolvedStack(ocr[n-1].capture,plate),value>0,
+              !noShowAtSeat(ocr[n-1].capture,plate),!heroCanStillAct(ocr[n-1].capture,seat:plate) else{return false}
+        low=min(low,value);high=max(high,value)
+        guard high-low<=tolerance else{return false}
+        let text=plate.text.trimmingCharacters(in:.whitespaces)
+        if n<f {
+            guard text==token,piUnresolvedUniquePair(ocr[n-1].capture,cards[n-1],plate) else{return false}
+        } else {
+            guard piUnresolvedPairs(cards[n-1],plate).isEmpty else{return false}
+            if n<=f+2 {guard completedActionLabel(text)=="FOLD" else{return false}}
+            else if nameFrames.contains(n) {guard text==named.player else{return false}}
+            else {guard completedActionLabel(text)=="FOLD" || text==token else{return false}}
+        }
+    }
+    // Revalidate an independently retained opponent through the fold window.
+    return seats.contains{other in
+        guard other.hand==physical.hand,other.physicalSeatID != id,other.dealtIn,
+              let dealt=other.firstCardFrame,dealt<=f-2 else{return false}
+        return (f-2...f+2).allSatisfy{n in
+            guard let plate=piUnresolvedPlate(ocr[n-1].capture,other.x,other.y),
+                  !["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(physicalSeatLabel(plate.text)) else{return false}
+            return piUnresolvedUniquePair(ocr[n-1].capture,cards[n-1],plate)
+        }
+    }
+}
+
+#if os(macOS)
+func piSpaceNameAudit(_ input:URL,_ report:URL) throws {
+    let d=JSONDecoder()
+    let frames=try d.decode(
+        [Frame].self,
+        from:Data(contentsOf:input.appendingPathComponent("frames.json")))
+    let cards=try d.decode(
+        [FrameCardPairs].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "observed_card_back_pairs.json")))
+    try require(frames.count == cards.count && !frames.isEmpty,
+        "NAME_SCOPE_FRAME_COUNT_MISMATCH")
+
+    var accepted=[String:Int]()
+    var withCards=[String:Int]()
+    var sourceFrames=[String:[Int]]()
+
+    for n in 1...frames.count {
+        let row=try d.decode(
+            LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json",n))))
+        try require(
+            row.frame == n && cards[n-1].frame == n &&
+            cards[n-1].sourceFingerprint == row.sourceFingerprint,
+            "NAME_SCOPE_FRAME_MISMATCH_\(n)")
+
+        for label in row.capture.lines
+            where label.confidence >= 0.8 &&
+                  label.text.contains(" ") &&
+                  plausibleACRPlayerName(label.text) {
+            let name=label.text.trimmingCharacters(in:.whitespaces)
+            let stacks=row.capture.lines.filter { stack in
+                stack.confidence >= 0.8 &&
+                abs(stack.x-label.x) < 0.028 &&
+                label.y-stack.y > 0.025 &&
+                label.y-stack.y < 0.058 &&
+                physicalSeatNumber(stack.text) != nil
+            }
+            guard stacks.count == 1 else {continue}
+            accepted[name,default:0] += 1
+            sourceFrames[name,default:[]].append(n)
+
+            let pairCount=(
+                cards[n-1].pairs +
+                (cards[n-1].faceUpPairs ?? [])
+            ).filter {
+                physicalCardPairAt($0,name:label)
+            }.count
+
+            if pairCount == 1 {
+                withCards[name,default:0] += 1
+            }
+        }
+    }
+
+    let payload:[String:Any]=[
+        "schema":"PI_MULTIWORD_NAME_AUDIT_V1",
+        "recorded_frames":frames.count,
+        "new_multiword_nameplate_stack_observations":accepted,
+        "confirmed_multiword_nameplate_card_observations":withCards,
+        "frame_ids_by_name":sourceFrames,
+        "api_calls":0,
+        "input_modified":false
+    ]
+    try JSONSerialization.data(
+        withJSONObject:payload,
+        options:[.prettyPrinted,.sortedKeys]
+    ).write(to:report,options:.atomic)
+    print("NAME_SCOPE frames=\(frames.count) names=\(accepted) cards=\(withCards)")
+}
+
+func piSpace348Replay(_ input:URL,_ output:URL) async throws {
+    let fm=FileManager.default
+    let d=JSONDecoder()
+
+    try require(!fm.fileExists(atPath:output.path),
+        "REPLAY_OUTPUT_ALREADY_EXISTS")
+
+    let before=try Data(contentsOf:input.appendingPathComponent(
+        "authoritative_checkpoint.json"))
+    try require(
+        frameFingerprint(before) ==
+        "sha256:7a8d599d4342bfd58ad20666e7f0f17f7681e874c5550fcb5394c96611cb7564",
+        "REPLAY_INPUT_CHECKPOINT_CHANGED")
+
+    let previous=try d.decode(DurableState.self,from:before)
+    let frames=try d.decode(
+        [Frame].self,
+        from:Data(contentsOf:input.appendingPathComponent("frames.json")))
+    let boards=try d.decode(
+        [LocalBoardObservation].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "local_board_observations.json")))
+    let cards=try d.decode(
+        [FrameCardPairs].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "observed_card_back_pairs.json")))
+
+    try require(
+        frames.count==348 && boards.count==348 &&
+        cards.count==348 && previous.cursor==348 &&
+        previous.commits.flatMap({$0.accepted}).count==43,
+        "REPLAY_INPUT_COUNTS_CHANGED")
+
+    for folder in ["frames","accepted","responses"] {
+        try fm.createDirectory(
+            at:output.appendingPathComponent(folder),
+            withIntermediateDirectories:true)
+    }
+
+    try require(
+        setenv("PI_NATIVE_CURRENT_HAND_SHADOW_PATH",
+            output.appendingPathComponent("native_current_hand.txt").path,1)==0 &&
+        setenv("PI_CARD_API_RECEIPTS_DIRECTORY",input.path,1)==0,
+        "REPLAY_OUTPUT_ENVIRONMENT_FAILED")
+
+    let rec=Recorder(
+        directory:output,
+        live:output.appendingPathComponent("live_hand.txt"),
+        verbose:false,localSemanticOnly:true)
+    try await rec.publish()
+
+    var imageHashes=[String]()
+    for n in 1...348 {
+        let f=frames[n-1]
+        let ocr=try d.decode(
+            LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json",n))))
+        let bytes=try Data(contentsOf:input.appendingPathComponent(f.file))
+        let sha=frameFingerprint(bytes)
+
+        try require(
+            f.id==n && f.file==String(format:"frames/%06d.jpg",n) &&
+            f.width==3456 && f.height==2234 &&
+            ocr.frame==n && ocr.sourceFingerprint==sha &&
+            boards[n-1].frame==n &&
+            boards[n-1].sourceFingerprint==sha &&
+            cards[n-1].frame==n &&
+            cards[n-1].sourceFingerprint==sha &&
+            boards[n-1].hand==currentLocalHand(ocr.capture) &&
+            cards[n-1].hand==currentLocalHand(ocr.capture),
+            "REPLAY_ORIGINAL_FRAME_PROOF_\(n)")
+
+        imageHashes.append(sha)
+        try await rec.add(
+            bytes,start:f.started,end:f.captured,
+            width:f.width,height:f.height,
+            local:ocr.capture,
+            boardCount:boards[n-1].visibleBoardCount,
+            cardBackPairs:cards[n-1].pairs,
+            faceUpCardPairs:cards[n-1].faceUpPairs)
+
+        if let problem=await rec.failure() {
+            throw Problem("RECORDER_FAILED_FRAME_\(n): \(problem)")
+        }
+        if n%40==0 {
+            print("OFFLINE_REPLAY_PROGRESS \(n)/348")
+        }
+    }
+
+    await rec.captureDone()
+    try await rec.finish()
+    let events=await rec.events
+    let status=await rec.status()
+    let cpBytes=try Data(contentsOf:output.appendingPathComponent(
+        "authoritative_checkpoint.json"))
+    let cp=try d.decode(DurableState.self,from:cpBytes)
+
+    try require(
+        cp.cursor==348 && status.pending==0 &&
+        status.calls==0 &&
+        cp.commits.flatMap({$0.accepted})==events,
+        "OFFLINE_REPLAY_COMMIT_INVARIANT")
+
+    let histories=output.appendingPathComponent(
+        "history",isDirectory:true)
+    let historyCount=(try? fm.contentsOfDirectory(
+        atPath:histories.path))?.filter{$0.hasSuffix(".txt")}.count ?? 0
+
+    let memberData=try Data(contentsOf:output.appendingPathComponent(
+        "observed_physical_dealt_seats.json"))
+    let members=try JSONSerialization.jsonObject(
+        with:memberData) as? [[String:Any]] ?? []
+    let assigned=members.filter {
+        $0["player"] as? String=="Apstrik 997" &&
+        $0["dealtIn"] as? Bool==true
+    }
+
+    let ringData=try Data(contentsOf:output.appendingPathComponent(
+        "observed_causal_blind_rings.json"))
+    let rings=try JSONSerialization.jsonObject(
+        with:ringData) as? [Any] ?? []
+
+    let orderData=try Data(contentsOf:output.appendingPathComponent(
+        "observed_hand_seat_order.json"))
+    let orders=try JSONSerialization.jsonObject(
+        with:orderData) as? [Any] ?? []
+
+    let payload:[String:Any]=[
+        "schema":"PI348_SPACED_NAME_REPLAY_V1",
+        "frame_count":348,
+        "input_checkpoint_sha256":frameFingerprint(before),
+        "replay_checkpoint_sha256":frameFingerprint(cpBytes),
+        "original_event_count":43,
+        "replay_event_count":events.count,
+        "replay_action_count":events.filter{$0.kind=="action"}.count,
+        "events":try JSONSerialization.jsonObject(with:encoded(events)),
+        "input_frame_fingerprints":imageHashes,
+        "named_physical_seat_memberships":assigned,
+        "causal_blind_ring_count":rings.count,
+        "certified_seat_order_count":orders.count,
+        "archived_hand_count":historyCount,
+        "api_calls":status.calls,
+        "stored_card_receipts_unchanged":true,
+        "input_files_modified":false
+    ]
+
+    let report=try JSONSerialization.data(
+        withJSONObject:payload,options:[.sortedKeys])
+    try report.write(
+        to:output.appendingPathComponent("report.canonical.json"),
+        options:.atomic)
+
+    print("REPLAY_COMPLETE frames=348 events=\(events.count) actions=\(events.filter{$0.kind=="action"}.count) named_seats=\(assigned.count) ring=\(rings.count) order=\(orders.count) api_calls=0")
+}
+#endif
+
+#if os(macOS)
+func piHistoricalFullReplay(
+    _ input:URL,
+    _ output:URL,
+    _ receipts:URL,
+    _ pin:String
+) async throws {
+    let golden:[String:(Int,Int,Int,Int)] = [
+        "c809118e0da0cf00149109de635e6dd3f8d16778e94b7aee5e9346737202893a":(349,42,32,8),
+        "e9a02f3dea68bc9debef8ee72782dc0e4669b3ff3c90a9c6bf0bfdc85225d18f":(369,46,25,11),
+        "b9035cb10696170f3b8007a5af86b65c8b8035a4d122c0c2134c43e91bc2d220":(397,36,27,8)
+    ]
+
+    guard let expected = golden[pin] else {
+        throw Problem("UNRECOGNIZED_GOLDEN_CHECKPOINT")
+    }
+
+    let (count,eventsExpected,actionsExpected,receiptsExpected) = expected
+    let fm = FileManager.default
+    let decoder = JSONDecoder()
+
+    try require(
+        !fm.fileExists(atPath:output.path),
+        "REPLAY_OUTPUT_MUST_BE_NEW"
+    )
+
+    let originalBytes = try Data(
+        contentsOf:input.appendingPathComponent(
+            "authoritative_checkpoint.json"
+        )
+    )
+    let original = try decoder.decode(
+        DurableState.self,from:originalBytes
+    )
+    let originalEvents = original.commits.flatMap{$0.accepted}
+
+    try require(
+        frameFingerprint(originalBytes)=="sha256:"+pin &&
+        original.cursor==count &&
+        originalEvents.count==eventsExpected &&
+        originalEvents.filter{$0.kind=="action"}.count==actionsExpected &&
+        original.session=="session",
+        "HISTORICAL_GOLDEN_CHECKPOINT_CHANGED"
+    )
+
+    let frames = try decoder.decode(
+        [Frame].self,
+        from:Data(contentsOf:input.appendingPathComponent("frames.json"))
+    )
+    let boards = try decoder.decode(
+        [LocalBoardObservation].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "local_board_observations.json"))
+    )
+    let cards = try decoder.decode(
+        [FrameCardPairs].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "observed_card_back_pairs.json"))
+    )
+
+    try require(
+        frames.count==count &&
+        boards.count==count &&
+        cards.count==count,
+        "HISTORICAL_FRAME_COUNTS_CHANGED"
+    )
+
+    let receiptsPath=receipts.appendingPathComponent(
+        "card_api_result_receipts.json"
+    )
+    let receiptBytes=try Data(contentsOf:receiptsPath)
+    let ledger=try JSONSerialization.jsonObject(
+        with:receiptBytes
+    ) as? [String:Any] ?? [:]
+    let requests=ledger["requests"] as? [[String:Any]] ?? []
+
+    try require(
+        ledger["schema"] as? String=="PI_EXISTING_CARD_API_TRANSPORT_V1" &&
+        requests.count==receiptsExpected,
+        "HISTORICAL_SAVED_RECEIPTS_CHANGED"
+    )
+
+    for folder in ["frames","accepted","responses"] {
+        try fm.createDirectory(
+            at:output.appendingPathComponent(folder,isDirectory:true),
+            withIntermediateDirectories:true
+        )
+    }
+
+    try require(
+        setenv("PI_NATIVE_CURRENT_HAND_SHADOW_PATH",
+            output.appendingPathComponent(
+                "native_current_hand.txt"
+            ).path,1)==0 &&
+        setenv("PI_CARD_API_RECEIPTS_DIRECTORY",
+            receipts.path,1)==0,
+        "HISTORICAL_REPLAY_ENVIRONMENT_FAILED"
+    )
+
+    let recorder=Recorder(
+        directory:output,
+        live:output.appendingPathComponent("live.txt"),
+        verbose:false,
+        localSemanticOnly:true
+    )
+
+    try await recorder.publish()
+
+    var inputHashes=[String]()
+    var allOCR=[LocalOCRFrame]()
+
+    for n in 1...count {
+        let frame=frames[n-1]
+        let ocr=try decoder.decode(
+            LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json",n)))
+        )
+        let image=try Data(
+            contentsOf:input.appendingPathComponent(frame.file)
+        )
+        let fingerprint=frameFingerprint(image)
+        let hand=currentLocalHand(ocr.capture)
+
+        try require(
+            frame.id==n &&
+            frame.file==String(format:"frames/%06d.jpg",n) &&
+            frame.width==3456 &&
+            frame.height==2234 &&
+            ocr.frame==n &&
+            ocr.sourceFingerprint==fingerprint &&
+            boards[n-1].frame==n &&
+            boards[n-1].sourceFingerprint==fingerprint &&
+            boards[n-1].hand==hand &&
+            cards[n-1].frame==n &&
+            cards[n-1].sourceFingerprint==fingerprint &&
+            cards[n-1].hand==hand,
+            "HISTORICAL_INPUT_FRAME_NOT_OWNED_\(n)"
+        )
+
+        inputHashes.append(fingerprint)
+        allOCR.append(ocr)
+
+        try await recorder.add(
+            image,
+            start:frame.started,
+            end:frame.captured,
+            width:frame.width,
+            height:frame.height,
+            local:ocr.capture,
+            boardCount:boards[n-1].visibleBoardCount,
+            cardBackPairs:cards[n-1].pairs,
+            faceUpCardPairs:cards[n-1].faceUpPairs
+        )
+
+        if let failure=await recorder.failure() {
+            throw Problem(
+                "HISTORICAL_RECORDER_FRAME_\(n): \(failure)"
+            )
+        }
+
+        if n%60==0 || n==count {
+            print("HISTORICAL_REPLAY_PROGRESS frames=\(n)/\(count)")
+        }
+    }
+
+    await recorder.captureDone()
+    try await recorder.finish()
+
+    let outputEvents=await recorder.events
+    let status=await recorder.status()
+    let newBytes=try Data(contentsOf:output.appendingPathComponent(
+        "authoritative_checkpoint.json"))
+    let checkpoint=try decoder.decode(
+        DurableState.self,from:newBytes
+    )
+
+    let byteIdentity=newBytes==originalBytes
+    let eventIdentity=outputEvents==originalEvents
+    let originalFacts=committedFoldFacts(originalEvents)
+    let generatedFacts=try decoder.decode(
+        [CommittedFold].self,
+        from:Data(contentsOf:output.appendingPathComponent(
+            "committed_fold_facts.json"))
+    )
+
+    let replayFrames=await recorder.frames
+    let replayBoard=await recorder.localBoard
+    let replayCards=await recorder.localCardBacks
+    let replayOCR=await recorder.localOCR
+
+    let observationIdentity =
+        replayFrames==frames &&
+        replayBoard==boards &&
+        replayCards==cards &&
+        replayOCR==allOCR
+
+    let oldHistory=input.appendingPathComponent(
+        "history",isDirectory:true
+    )
+    let newHistory=output.appendingPathComponent(
+        "history",isDirectory:true
+    )
+    let historyNames=try fm.contentsOfDirectory(
+        atPath:oldHistory.path
+    ).filter{$0.hasSuffix(".txt")}.sorted()
+
+    var changedHistories=[String]()
+
+    for name in historyNames {
+        let oldText=try Data(
+            contentsOf:oldHistory.appendingPathComponent(name)
+        )
+        let newText=try Data(
+            contentsOf:newHistory.appendingPathComponent(name)
+        )
+
+        if oldText != newText {
+            changedHistories.append(name)
+        }
+    }
+
+    var receiptFailures=[String]()
+    let hands=Set(
+        requests.compactMap{$0["hand"] as? String}
+    ).sorted()
+
+    for hand in hands {
+        do {
+            let lines=try piAPIReceiptLines(
+                hand:hand,
+                through:checkpoint.cursor,
+                root:output,
+                frames:replayFrames,
+                ocr:replayOCR,
+                board:replayBoard,
+                receiptsDirectory:receipts
+            )
+            let history=try String(
+                contentsOf:newHistory.appendingPathComponent(
+                    "hand_\(hand).txt"
+                ),
+                encoding:.utf8
+            )
+
+            if lines.isEmpty || !lines.allSatisfy({history.contains($0)}) {
+                receiptFailures.append(
+                    hand+":missing receipt publication"
+                )
+            }
+        } catch {
+            receiptFailures.append(
+                hand+":"+String(describing:error)
+            )
+        }
+    }
+
+    let eventIDs=try outputEvents.map{
+        String(decoding:try encoded($0),as:UTF8.self)
+    }
+
+    let checks:[String:Bool]=[
+        "all_input_frames_owned":inputHashes.count==count,
+        "all_frames_committed":
+            checkpoint.cursor==count && status.pending==0,
+        "all_original_events_identical_in_order":eventIdentity,
+        "event_count_identical":outputEvents.count==eventsExpected,
+        "action_count_identical":
+            outputEvents.filter{$0.kind=="action"}.count==actionsExpected,
+        "checkpoint_bytes_identical":byteIdentity,
+        "fold_facts_identical":generatedFacts==originalFacts,
+        "stored_observations_identical":observationIdentity,
+        "archived_histories_byte_identical":changedHistories.isEmpty,
+        "no_new_card_api_calls":status.calls==0,
+        "no_duplicate_exact_events":
+            Set(eventIDs).count==outputEvents.count,
+        "saved_card_receipts_published":receiptFailures.isEmpty,
+        "receipts_unchanged":
+            (try Data(contentsOf:receiptsPath))==receiptBytes
+    ]
+
+    let failed=checks.filter{!$0.value}.map{$0.key}.sorted()
+
+    let report:[String:Any]=[
+        "schema":"PI_HISTORICAL_FULL_REGRESSION_V1",
+        "frames":count,
+        "expected_checkpoint_sha256":"sha256:"+pin,
+        "actual_checkpoint_sha256":frameFingerprint(newBytes),
+        "accepted_events":outputEvents.count,
+        "accepted_actions":
+            outputEvents.filter{$0.kind=="action"}.count,
+        "saved_card_receipts":requests.count,
+        "api_calls":status.calls,
+        "checks":checks,
+        "failed_checks":failed,
+        "changed_histories":changedHistories,
+        "receipt_failures":receiptFailures,
+        "input_frame_hashes":inputHashes,
+        "production_modified":false,
+        "scope":"Full saved-observation replay; no new image detection or live capture."
+    ]
+
+    try json(report).write(
+        to:output.appendingPathComponent("report.canonical.json"),
+        options:.atomic
+    )
+
+    print(
+        "HISTORICAL_REPLAY_RESULT frames=\(count) " +
+        "events=\(outputEvents.count) " +
+        "actions=\(outputEvents.filter{$0.kind=="action"}.count) " +
+        "failures=\(failed.joined(separator:","))"
+    )
+
+    try require(
+        failed.isEmpty,
+        "HISTORICAL_REGRESSION_FAILED: "+failed.joined(separator:",")
     )
 }
 #endif
