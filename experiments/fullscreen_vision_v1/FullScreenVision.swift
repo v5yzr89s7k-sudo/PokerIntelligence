@@ -6140,6 +6140,68 @@ actor Recorder {
         return note
     }
 
+    // A later name may describe one already accepted physical fold.
+    // This supplemental file never changes the authoritative event.
+    func publishLateFoldIdentitySidecar() throws {
+        guard localSemanticOnly && cursor > 0 else { return }
+
+        try require(
+            cursor <= localOCR.count &&
+            cursor <= localCardBacks.count &&
+            durableCommits.last?.reading.through_frame == cursor &&
+            durableCommits.flatMap({$0.accepted}) == events,
+            "Late identity projection requires authoritative committed events"
+        )
+
+        let entries: [[String:Any]] = events.compactMap { e in
+            guard let p = piLatePhysicalFoldName(
+                e,
+                memberships:publishedPhysicalMembership,
+                ocr:localOCR,
+                cards:localCardBacks,
+                through:cursor
+            ) else { return nil }
+
+            return [
+                "hand":e.hand,
+                "player":p.player,
+                "physical_seat_id":p.seatID,
+                "physical_frame":p.physicalFrame,
+                "accepted_frame":e.frame,
+                "original_event_text":e.text,
+                "original_event_evidence":e.evidence,
+                "display_annotation":piLateIdentityArchiveNote(
+                    e,
+                    members:publishedPhysicalMembership,
+                    ocr:localOCR,
+                    cards:localCardBacks,
+                    through:cursor
+                )
+            ]
+        }
+
+        let payload:[String:Any] = [
+            "schema":"PI_COMMITTED_FOLD_IDENTITY_SIDECAR_V1",
+            "committed_through_frame":cursor,
+            "certified_alias_count":entries.count,
+            "annotations":entries,
+            "actions_created":0,
+            "events_rewritten":false,
+            "authoritative_checkpoint_unchanged":true,
+            "archive_histories_unchanged":true,
+            "identity_scope":"SAME_HAND_PHYSICAL_SEAT_ONLY"
+        ]
+
+        let output = directory.appendingPathComponent(
+            "observed_late_fold_identity_annotations.json"
+        )
+        let data = try json(payload)
+
+        if (try? Data(contentsOf:output)) != data {
+            try data.write(to:output,options:.atomic)
+        }
+    }
+
     func publishHandArchives() throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
@@ -6761,6 +6823,7 @@ actor Recorder {
             to: directory.appendingPathComponent("current_hand.txt"),
             options: .atomic)
         try publishHandArchives()
+        try publishLateFoldIdentitySidecar()
         try publishFoldReceipts(hand:observedCurrentHand)
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
@@ -9876,6 +9939,12 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-late-identity-audit" {
+                try piLateIdentityAudit(
+                    URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[3]))
+                return
+            }
             if CommandLine.arguments.count == 6 && CommandLine.arguments[1] == "--pi-historical-regression" {
                 try await piHistoricalFullReplay(
                     URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
@@ -19083,3 +19152,313 @@ func piHistoricalFullReplay(
     )
 }
 #endif
+
+// Read-only late identity projection for ONE already committed physical fold.
+// The authoritative Event, frame and action count remain immutable.
+struct PILateFoldName: Equatable {
+    let player: String
+    let seatID: String
+    let physicalFrame: Int
+    let confirmationFrame: Int
+}
+
+func piLatePhysicalFoldName(
+    _ event: Event,
+    memberships: [PhysicalSeatMembership],
+    ocr: [LocalOCRFrame],
+    cards: [FrameCardPairs],
+    through: Int
+) -> PILateFoldName? {
+    guard event.kind == "action", event.basis == "inferred",
+          event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "),
+          through <= ocr.count, through <= cards.count,
+          event.frame <= through,
+          event.hand.range(of:"^[0-9]{8,12}$",options:.regularExpression) != nil
+    else { return nil }
+
+    func field(_ key:String) -> String? {
+        let values = event.evidence.split(separator:";").map {
+            $0.trimmingCharacters(in:.whitespacesAndNewlines)
+        }.filter { $0.hasPrefix(key) }
+        guard values.count == 1 else { return nil }
+        return String(values[0].dropFirst(key.count))
+    }
+
+    guard let seatID = field("physical_seat_id="),
+          event.text == "UNKNOWN_\(seatID) folds.",
+          field("actor=") == "UNKNOWN_\(seatID)",
+          field("identity=") == "NAME_UNRESOLVED",
+          field("execution=") == "EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS",
+          field("within_frame_order=") == "UNKNOWN",
+          let fold = field("physical_action_frame=").flatMap(Int.init),
+          fold >= 2, fold < event.frame,
+          field("first_missing_cards_frame=").flatMap(Int.init) == fold,
+          field("confirmation_frame=").flatMap(Int.init) == event.frame,
+          let originals = field("original_fingerprints="),
+          let frameList = field("original_frames=")
+    else { return nil }
+
+    let associated = memberships.filter {
+        $0.hand == event.hand && $0.physicalSeatID == seatID
+    }
+
+    guard associated.count == 1, let seat = associated.first,
+          seat.dealtIn, seat.foldActionFrame == fold,
+          seat.lastCardFrame == fold - 1,
+          let firstCard = seat.firstCardFrame, firstCard < fold,
+          seat.membershipBasis == "SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS" ||
+             seat.membershipBasis == "LATER_RECOGNIZED_SAME_HAND_PHYSICAL_HOLE_CARDS" ||
+             seat.membershipBasis == "CAPTURE_START_PHYSICAL_HOLE_CARDS",
+          let player = seat.player, plausibleACRPlayerName(player),
+          seat.nameSourceFrames.count == 2,
+          seat.nameSourceFrames[0] > event.frame,
+          seat.nameSourceFrames[1] == seat.nameSourceFrames[0] + 1,
+          seat.nameSourceFrames[1] <= through,
+          memberships.filter({
+              $0.hand == event.hand && $0.dealtIn &&
+              $0.physicalSeatID != seatID && $0.player == player
+          }).isEmpty
+    else { return nil }
+
+    let lastName = seat.nameSourceFrames[1]
+
+    guard ((fold - 1)...lastName).allSatisfy({ n in
+        let row = ocr[n-1], c = cards[n-1]
+        return row.frame == n && c.frame == n &&
+            row.capture.error == nil &&
+            currentLocalHand(row.capture) == event.hand &&
+            c.hand == event.hand &&
+            row.sourceFingerprint == c.sourceFingerprint
+    }) else { return nil }
+
+    func seatLines(_ n:Int) -> [LocalOCRLine] {
+        ocr[n-1].capture.lines.filter {
+            $0.confidence >= 0.8 &&
+            abs($0.x - seat.x) < 0.018 &&
+            abs($0.y - seat.y) < 0.018
+        }
+    }
+
+    func plate(_ n:Int, _ expected:String) -> LocalOCRLine? {
+        let found = seatLines(n)
+        return found.count == 1 && found[0].text == expected
+            ? found[0] : nil
+    }
+
+    guard let prior = plate(fold - 1,player),
+          plate(fold,"FOLD") != nil,
+          plate(fold + 1,"FOLD") != nil,
+          plate(event.frame,"FOLD") != nil,
+          plate(seat.nameSourceFrames[0],player) != nil,
+          plate(lastName,player) != nil
+    else { return nil }
+
+    for n in fold...lastName {
+        for line in seatLines(n) {
+            if plausibleACRPlayerName(line.text) &&
+               line.text != player { return nil }
+
+            let normalized = physicalSeatLabel(line.text)
+            if ["DONTSHOW","WINNER","WINER"].contains(normalized) {
+                return nil
+            }
+        }
+    }
+
+    let tolerance = Decimal(string:"0.01")!
+    let sampleFrames = [
+        fold-1, fold, fold+1, event.frame
+    ] + seat.nameSourceFrames
+
+    var stacks = [Decimal]()
+
+    for n in Set(sampleFrames).sorted() {
+        guard let label = plate(
+            n,
+            n == fold-1 || seat.nameSourceFrames.contains(n)
+                ? player : "FOLD"
+        ) else { return nil }
+
+        let amounts = ocr[n-1].capture.lines.compactMap {
+            line -> Decimal? in
+            guard line.confidence >= 0.8,
+                  abs(line.x - label.x) < 0.028,
+                  label.y-line.y > 0.025,
+                  label.y-line.y < 0.058
+            else { return nil }
+            return physicalSeatNumber(line.text)
+        }
+
+        guard amounts.count == 1, amounts[0] > 0
+        else { return nil }
+
+        stacks.append(amounts[0])
+    }
+
+    guard let smallest = stacks.min(),
+          let largest = stacks.max(),
+          largest-smallest <= tolerance
+    else { return nil }
+
+    func count(_ n:Int) -> Int {
+        let c = cards[n-1]
+        return (c.pairs + (c.faceUpPairs ?? [])).filter {
+            physicalCardPairAt($0,name:prior)
+        }.count
+    }
+
+    guard count(fold-1) == 1,
+          (fold...lastName).allSatisfy({count($0) == 0})
+    else { return nil }
+
+    let originalEntries = originals.split(separator:",").map(String.init)
+    let originalFrames = frameList.split(separator:",").compactMap {
+        Int($0)
+    }
+
+    guard originalEntries.count == originalFrames.count,
+          Set(originalFrames).count == originalFrames.count,
+          Set([fold-1,fold,event.frame]).isSubset(
+              of:Set(originalFrames)
+          ),
+          originalEntries.allSatisfy({ entry in
+              guard let colon = entry.firstIndex(of:":"),
+                    let n = Int(entry[..<colon]),
+                    n >= 1, n <= event.frame,
+                    originalFrames.contains(n)
+              else { return false }
+
+              return String(entry[entry.index(after:colon)...]) ==
+                  ocr[n-1].sourceFingerprint
+          })
+    else { return nil }
+
+    return PILateFoldName(
+        player:player,
+        seatID:seatID,
+        physicalFrame:fold,
+        confirmationFrame:event.frame
+    )
+}
+
+func piLateIdentityArchiveNote(
+    _ event: Event,
+    members:[PhysicalSeatMembership],
+    ocr:[LocalOCRFrame],
+    cards:[FrameCardPairs],
+    through:Int
+) -> String {
+    guard let p = piLatePhysicalFoldName(
+        event,
+        memberships:members,
+        ocr:ocr,
+        cards:cards,
+        through:through
+    ) else { return "" }
+
+    return " [SAME-HAND PHYSICAL IDENTITY: \(p.player); original anonymous fold retained; physical f\(p.physicalFrame), confirmed f\(p.confirmationFrame); no extra action]"
+}
+
+func piLateIdentityAudit(
+    _ input: URL,
+    _ output: URL
+) throws {
+    let fm = FileManager.default
+    try require(
+        !fm.fileExists(atPath:output.path),
+        "IDENTITY_AUDIT_OUTPUT_EXISTS"
+    )
+
+    let decoder = JSONDecoder()
+    let cpBytes = try Data(
+        contentsOf:input.appendingPathComponent(
+            "authoritative_checkpoint.json"
+        )
+    )
+    let cp = try decoder.decode(
+        DurableState.self,
+        from:cpBytes
+    )
+    let members = try decoder.decode(
+        [PhysicalSeatMembership].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "observed_physical_dealt_seats.json"
+        ))
+    )
+    let card = try decoder.decode(
+        [FrameCardPairs].self,
+        from:Data(contentsOf:input.appendingPathComponent(
+            "observed_card_back_pairs.json"
+        ))
+    )
+    let ocr = try (1...cp.cursor).map { n in
+        try decoder.decode(
+            LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json",n)
+            ))
+        )
+    }
+
+    try require(
+        card.count == cp.cursor,
+        "IDENTITY_AUDIT_FRAME_COUNT"
+    )
+
+    let events = cp.commits.flatMap { $0.accepted }
+    var details = [[String:Any]]()
+
+    for event in events {
+        guard let proof = piLatePhysicalFoldName(
+            event,
+            memberships:members,
+            ocr:ocr,
+            cards:card,
+            through:cp.cursor
+        ) else { continue }
+
+        details.append([
+            "hand":event.hand,
+            "player":proof.player,
+            "physical_seat_id":proof.seatID,
+            "physical_frame":proof.physicalFrame,
+            "accepted_frame":proof.confirmationFrame,
+            "original_event_text":event.text,
+            "archived_annotation":piLateIdentityArchiveNote(
+                event,
+                members:members,
+                ocr:ocr,
+                cards:card,
+                through:cp.cursor
+            )
+        ])
+    }
+
+    let report:[String:Any] = [
+        "schema":"PI_LATE_PHYSICAL_FOLD_IDENTITY_AUDIT_V1",
+        "session":input.path,
+        "frames":cp.cursor,
+        "accepted_events":events.count,
+        "accepted_actions":events.filter {
+            $0.kind == "action"
+        }.count,
+        "checkpoint_sha256":frameFingerprint(cpBytes),
+        "late_identity_projections":details,
+        "late_identity_projection_count":details.count,
+        "event_count_delta":0,
+        "production_modified":false,
+        "original_event_mutated":false,
+        "api_calls":0
+    ]
+
+    try json(report).write(
+        to:output,
+        options:.atomic
+    )
+
+    print(
+        "LATE_NAME_AUDIT frames=\(cp.cursor) " +
+        "events=\(events.count) late_names=\(details.count) " +
+        "actions_changed=0"
+    )
+}
