@@ -6202,6 +6202,18 @@ actor Recorder {
         }
     }
 
+    // Optional identified views are additive. The original archives above
+    // and the authoritative cursor retain exclusive action ownership.
+    func publishIdentifiedHistories() throws {
+        guard localSemanticOnly && cursor > 0 else { return }
+        try require(durableCommits.last?.reading.through_frame == cursor &&
+            durableCommits.flatMap({ $0.accepted }) == events,
+            "Identified view requires exact committed events")
+        _ = try piPublishIdentifiedHistoryViews(
+            input: directory, output: directory, accepted: events,
+            memberships: publishedPhysicalMembership,
+            ocr: localOCR, cards: localCardBacks, through: cursor)
+    }
     func publishHandArchives() throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
@@ -6824,6 +6836,7 @@ actor Recorder {
             options: .atomic)
         try publishHandArchives()
         try publishLateFoldIdentitySidecar()
+        try publishIdentifiedHistories()
         try publishFoldReceipts(hand:observedCurrentHand)
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
@@ -9939,6 +9952,12 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-identified-view-audit" {
+                try piOfflineIdentifiedHistoryAudit(
+                    URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
+                    URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true))
+                return
+            }
             if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-late-identity-audit" {
                 try piLateIdentityAudit(
                     URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
@@ -19460,5 +19479,235 @@ func piLateIdentityAudit(
         "LATE_NAME_AUDIT frames=\(cp.cursor) " +
         "events=\(events.count) late_names=\(details.count) " +
         "actions_changed=0"
+    )
+}
+
+import Foundation
+
+// Certified late-identity display is a derived read-only view.
+// It never edits the accepted Event, authoritative checkpoint or original archive.
+func piPublishIdentifiedHistoryViews(
+    input: URL,
+    output: URL,
+    accepted: [Event],
+    memberships: [PhysicalSeatMembership],
+    ocr: [LocalOCRFrame],
+    cards: [FrameCardPairs],
+    through: Int
+) throws -> [[String: Any]] {
+    let fm = FileManager.default
+    let sourceFolder = input.appendingPathComponent("history", isDirectory: true)
+    let displayFolder = output.appendingPathComponent("history_identified", isDirectory: true)
+
+    var certified = [String: [(Event, PILateFoldName)]]()
+
+    for event in accepted {
+        guard let proof = piLatePhysicalFoldName(
+            event, memberships: memberships,
+            ocr: ocr, cards: cards, through: through
+        ) else { continue }
+
+        certified[event.hand, default: []].append((event, proof))
+    }
+
+    var index = [[String: Any]]()
+
+    for hand in certified.keys.sorted() {
+        guard let matches = certified[hand], !matches.isEmpty else { continue }
+
+        let historyURL = sourceFolder.appendingPathComponent("hand_\(hand).txt")
+        let original = try Data(contentsOf: historyURL)
+
+        guard let sourceText = String(data: original, encoding: .utf8) else {
+            throw Problem("IDENTIFIED_HISTORY_SOURCE_NOT_UTF8")
+        }
+
+        var display = sourceText
+        var seen = Set<String>()
+        var identifiedPlayers = [String]()
+
+        for (event, proof) in matches.sorted(by: { $0.0.frame < $1.0.frame }) {
+            let key = "\(event.hand):\(event.frame):\(proof.seatID)"
+
+            try require(
+                seen.insert(key).inserted,
+                "IDENTIFIED_HISTORY_DUPLICATE_ACTION"
+            )
+
+            let originalActor = "UNKNOWN_\(proof.seatID)"
+
+            try require(
+                event.text == originalActor + " folds.",
+                "IDENTIFIED_HISTORY_ACTOR_NOT_ANONYMOUS"
+            )
+
+            let needle = "f\(proof.physicalFrame) (confirmed f\(event.frame)) " +
+                "[\(event.kind)/\(event.basis)] \(event.text)"
+
+            try require(
+                display.components(separatedBy: needle).count == 2,
+                "IDENTIFIED_HISTORY_ANCHOR_NOT_UNIQUE"
+            )
+
+            let replacement =
+                "f\(proof.physicalFrame) (confirmed f\(event.frame)) " +
+                "[\(event.kind)/\(event.basis)] \(proof.player) folds. " +
+                "[LATE PHYSICAL IDENTITY: original actor \(originalActor); " +
+                "physical f\(proof.physicalFrame), certified confirmation f\(event.frame); " +
+                "original action unchanged]"
+
+            display = display.replacingOccurrences(
+                of: needle, with: replacement
+            )
+
+            identifiedPlayers.append(proof.player)
+        }
+
+        let header =
+            "READ-ONLY IDENTIFIED VIEW — not the authoritative hand history.\n" +
+            "Original event, checkpoint, positions, amount uncertainty and chronology are unchanged.\n\n"
+
+        let bytes = Data((header + display).utf8)
+
+        try require(
+            (try Data(contentsOf: historyURL)) == original,
+            "IDENTIFIED_HISTORY_SOURCE_CHANGED_DURING_READ"
+        )
+
+        try fm.createDirectory(
+            at: displayFolder,
+            withIntermediateDirectories: true
+        )
+
+        let name = "hand_\(hand).identified.txt"
+        let url = displayFolder.appendingPathComponent(name)
+
+        if (try? Data(contentsOf: url)) != bytes {
+            try bytes.write(to: url, options: .atomic)
+        }
+
+        index.append([
+            "hand": hand,
+            "players": identifiedPlayers,
+            "identity_annotations": matches.count,
+            "original_archive_sha256": frameFingerprint(original),
+            "identified_view_sha256": frameFingerprint(bytes),
+            "file": "history_identified/\(name)"
+        ])
+    }
+
+    let manifest: [String: Any] = [
+        "schema": "PI_NONAUTHORITATIVE_IDENTIFIED_HISTORY_V1",
+        "committed_through_frame": through,
+        "identified_hand_count": index.count,
+        "identified_hands": index,
+        "actions_created": 0,
+        "events_rewritten": false,
+        "archive_histories_unchanged": true,
+        "view_is_non_authoritative": true
+    ]
+
+    let manifestURL = output.appendingPathComponent(
+        "observed_identified_history_views.json"
+    )
+
+    let manifestData = try json(manifest)
+
+    if (try? Data(contentsOf: manifestURL)) != manifestData {
+        try manifestData.write(to: manifestURL, options: .atomic)
+    }
+
+    return index
+}
+
+func piOfflineIdentifiedHistoryAudit(_ input: URL, _ output: URL) throws {
+    let fm = FileManager.default
+
+    try require(
+        !fm.fileExists(atPath: output.path),
+        "IDENTIFIED_AUDIT_OUTPUT_ALREADY_EXISTS"
+    )
+
+    let decoder = JSONDecoder()
+
+    let cpBytes = try Data(
+        contentsOf: input.appendingPathComponent("authoritative_checkpoint.json")
+    )
+
+    let checkpoint = try decoder.decode(
+        DurableState.self, from: cpBytes
+    )
+
+    let members = try decoder.decode(
+        [PhysicalSeatMembership].self,
+        from: Data(contentsOf: input.appendingPathComponent(
+            "observed_physical_dealt_seats.json"
+        ))
+    )
+
+    let card = try decoder.decode(
+        [FrameCardPairs].self,
+        from: Data(contentsOf: input.appendingPathComponent(
+            "observed_card_back_pairs.json"
+        ))
+    )
+
+    let ocr = try (1...checkpoint.cursor).map { n in
+        try decoder.decode(
+            LocalOCRFrame.self,
+            from: Data(contentsOf: input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json", n)
+            ))
+        )
+    }
+
+    try require(
+        card.count == checkpoint.cursor && checkpoint.cursor > 0,
+        "IDENTIFIED_AUDIT_FRAME_COUNT"
+    )
+
+    let originalEvents = checkpoint.commits.flatMap {
+        $0.accepted
+    }
+
+    try fm.createDirectory(
+        at: output,
+        withIntermediateDirectories: true
+    )
+
+    let names = try piPublishIdentifiedHistoryViews(
+        input: input,
+        output: output,
+        accepted: originalEvents,
+        memberships: members,
+        ocr: ocr,
+        cards: card,
+        through: checkpoint.cursor
+    )
+
+    let report: [String: Any] = [
+        "schema": "PI_NATIVE_IDENTIFIED_HISTORY_OFFLINE_AUDIT_V1",
+        "frames": checkpoint.cursor,
+        "original_checkpoint_sha256": frameFingerprint(cpBytes),
+        "original_accepted_events": originalEvents.count,
+        "original_accepted_actions": originalEvents.filter {
+            $0.kind == "action"
+        }.count,
+        "identified_hands": names,
+        "identity_count": names.reduce(0) {
+            $0 + ($1["identity_annotations"] as? Int ?? 0)
+        },
+        "events_rewritten": false,
+        "api_calls": 0
+    ]
+
+    try json(report).write(
+        to: output.appendingPathComponent("report.canonical.json"),
+        options: .atomic
+    )
+
+    print(
+        "NATIVE_IDENTIFIED_VIEW_AUDIT_PASS " +
+        "frames=\(checkpoint.cursor) views=\(names.count)"
     )
 }
