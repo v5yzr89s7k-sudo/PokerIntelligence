@@ -19230,7 +19230,10 @@ func piLatePhysicalFoldName(
              seat.membershipBasis == "CAPTURE_START_PHYSICAL_HOLE_CARDS",
           let player = seat.player, plausibleACRPlayerName(player),
           seat.nameSourceFrames.count == 2,
-          seat.nameSourceFrames[0] > event.frame,
+          (seat.nameSourceFrames[0] > event.frame ||
+           (fold >= 3 && seat.nameSourceFrames[0] == event.frame &&
+            event.frame == fold + 2 &&
+            seat.nameSourceFrames[1] == event.frame + 1)),
           seat.nameSourceFrames[1] == seat.nameSourceFrames[0] + 1,
           seat.nameSourceFrames[1] <= through,
           memberships.filter({
@@ -19240,8 +19243,12 @@ func piLatePhysicalFoldName(
     else { return nil }
 
     let lastName = seat.nameSourceFrames[1]
+    // Status overlays can hide a name until the confirmed fold frame.
+    // Only an ANTE -> FOLD -> name sequence in this SAME hand qualifies.
+    let postfoldAnte = seat.nameSourceFrames[0] == event.frame
+    let firstVerified = postfoldAnte ? fold - 2 : fold - 1
 
-    guard ((fold - 1)...lastName).allSatisfy({ n in
+    guard (firstVerified...lastName).allSatisfy({ n in
         let row = ocr[n-1], c = cards[n-1]
         return row.frame == n && c.frame == n &&
             row.capture.error == nil &&
@@ -19264,10 +19271,12 @@ func piLatePhysicalFoldName(
             ? found[0] : nil
     }
 
-    guard let prior = plate(fold - 1,player),
+    let priorLabel = postfoldAnte ? "ANTE" : player
+    guard let prior = plate(fold - 1,priorLabel),
+          (!postfoldAnte || plate(fold - 2,"ANTE") != nil),
           plate(fold,"FOLD") != nil,
           plate(fold + 1,"FOLD") != nil,
-          plate(event.frame,"FOLD") != nil,
+          plate(event.frame,postfoldAnte ? player : "FOLD") != nil,
           plate(seat.nameSourceFrames[0],player) != nil,
           plate(lastName,player) != nil
     else { return nil }
@@ -19285,18 +19294,17 @@ func piLatePhysicalFoldName(
     }
 
     let tolerance = Decimal(string:"0.01")!
-    let sampleFrames = [
+    let sampleFrames = (postfoldAnte ? [fold - 2] : []) + [
         fold-1, fold, fold+1, event.frame
     ] + seat.nameSourceFrames
 
     var stacks = [Decimal]()
 
     for n in Set(sampleFrames).sorted() {
-        guard let label = plate(
-            n,
-            n == fold-1 || seat.nameSourceFrames.contains(n)
-                ? player : "FOLD"
-        ) else { return nil }
+        let expectedPlate = seat.nameSourceFrames.contains(n) ? player :
+            (n == fold - 1 || (postfoldAnte && n == fold - 2)
+                ? priorLabel : "FOLD")
+        guard let label = plate(n,expectedPlate) else { return nil }
 
         let amounts = ocr[n-1].capture.lines.compactMap {
             line -> Decimal? in
@@ -19327,6 +19335,7 @@ func piLatePhysicalFoldName(
     }
 
     guard count(fold-1) == 1,
+          (!postfoldAnte || count(fold-2) == 1),
           (fold...lastName).allSatisfy({count($0) == 0})
     else { return nil }
 
@@ -19337,7 +19346,8 @@ func piLatePhysicalFoldName(
 
     guard originalEntries.count == originalFrames.count,
           Set(originalFrames).count == originalFrames.count,
-          Set([fold-1,fold,event.frame]).isSubset(
+          Set((postfoldAnte ? [fold - 2] : []) +
+              [fold-1,fold,event.frame]).isSubset(
               of:Set(originalFrames)
           ),
           originalEntries.allSatisfy({ entry in
