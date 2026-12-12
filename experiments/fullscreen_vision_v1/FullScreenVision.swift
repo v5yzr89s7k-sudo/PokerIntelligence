@@ -6266,6 +6266,26 @@ actor Recorder {
             memberships: publishedPhysicalMembership,
             ocr: localOCR, cards: localCardBacks, through: cursor)
     }
+    // Non-authoritative dealer-reported main-pot observations.
+    // The Recorder still owns the accepted action/result ledger.
+    func publishDealerMainPotSidecar() throws {
+        guard localSemanticOnly && cursor > 0 else { return }
+        try require(cursor <= localOCR.count &&
+            durableCommits.last?.reading.through_frame == cursor &&
+            durableCommits.flatMap({ $0.accepted }) == events,
+            "Dealer sidecar requires the committed checkpoint")
+        let checkpointBytes = try Data(contentsOf:checkpointURL)
+        let observations = piDealerMainPotObservations(
+            ocr:localOCR,committed:events,through:cursor,source:directory)
+        let payload = piDealerSettlementSidecar(observations,
+            through:cursor,checkpoint:frameFingerprint(checkpointBytes))
+        let url = directory.appendingPathComponent(
+            "observed_dealer_main_pot_settlements.json")
+        let data = try json(payload)
+        if (try? Data(contentsOf:url)) != data {
+            try data.write(to:url,options:.atomic)
+        }
+    }
     func publishHandArchives() throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
@@ -6889,6 +6909,7 @@ actor Recorder {
         try publishHandArchives()
         try publishLateFoldIdentitySidecar()
         try publishIdentifiedHistories()
+        try publishDealerMainPotSidecar()
         try publishFoldReceipts(hand:observedCurrentHand)
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
@@ -10004,6 +10025,12 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-dealer-settlement-audit" {
+                try piDealerSettlementAudit(
+                    input:URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    output:URL(fileURLWithPath:CommandLine.arguments[3],isDirectory:true))
+                return
+            }
             if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi319-replay" {
                 try await piReplay319(
                     URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
@@ -20002,3 +20029,183 @@ func piReplay319(_ input:URL,_ output:URL) async throws {
     )
 }
 #endif
+
+import Foundation
+// Non-authoritative, causal dealer-message settlement observation.
+// Never creates Event, action, award accounting, or inferred chip-to-BB amount.
+func piDealerMainPotObservations(
+    ocr: [LocalOCRFrame], committed: [Event], through: Int,
+    source: URL
+) -> [[String:Any]] {
+    guard through >= 5, through <= ocr.count else { return [] }
+    let upper = through
+    let tolerance = Decimal(string:"0.02")!
+    var observed = [[String:Any]]()
+    var seen = Set<String>()
+
+    func near(_ line:LocalOCRLine,_ x:Double,_ y:Double,_ dx:Double,_ dy:Double) -> Bool {
+        line.confidence >= 0.8 && abs(line.x-x) <= dx && abs(line.y-y) <= dy
+    }
+    func label(_ n:Int,_ text:String,_ x:Double,_ y:Double,_ dx:Double=0.032,_ dy:Double=0.022) -> LocalOCRLine? {
+        guard n>=1,n<=upper else {return nil}
+        let items=ocr[n-1].capture.lines.filter { $0.text==text && near($0,x,y,dx,dy) }
+        return items.count==1 ? items[0] : nil
+    }
+    func bb(_ text:String) -> Decimal? {
+        let value=text.trimmingCharacters(in:.whitespaces)
+        guard value.range(of:#"^[0-9]+(?:\.[0-9]{1,2})?\s*BB$"#, options:.regularExpression) != nil else {return nil}
+        let number=value.replacingOccurrences(of:"BB",with:"").trimmingCharacters(in:.whitespaces)
+        return Decimal(string:number,locale:Locale(identifier:"en_US_POSIX"))
+    }
+    func amount(_ n:Int,_ x:Double,_ y:Double,_ dx:Double,_ minDelta:Double,_ maxDelta:Double) -> Decimal? {
+        let items=ocr[n-1].capture.lines.compactMap { item -> Decimal? in
+            guard item.confidence>=0.8 && abs(item.x-x)<=dx &&
+                y-item.y >= minDelta && y-item.y <= maxDelta else {return nil}
+            return bb(item.text)
+        }
+        return items.count==1 ? items[0] : nil
+    }
+    func message(_ text:String) -> (String,Int)? {
+        let prefix="Dealer: "
+        let separator=" takes the main pot "
+        guard text.hasPrefix(prefix), text.components(separatedBy:separator).count==2 else {return nil}
+        let chunks=text.components(separatedBy:separator)
+        let player=String(chunks[0].dropFirst(prefix.count))
+        guard plausibleACRPlayerName(player) else {return nil}
+        var chips=chunks[1]
+        if chips.hasSuffix("."){chips.removeLast()}
+        guard chips.range(of:#"^[0-9]{1,3}(?:,[0-9]{3})*$|^[0-9]+$"#, options:.regularExpression) != nil,
+              let value=Int(chips.replacingOccurrences(of:",",with:"")),value>0 else {return nil}
+        return (player,value)
+    }
+
+    // Two preceding same-hand frames exclude messages carried across hand changes.
+    // Two subsequent frames require persistence, not one-frame OCR invention.
+    for n in 3...(upper-2) {
+        guard let hand=currentLocalHand(ocr[n-1].capture),
+            currentLocalHand(ocr[n-2].capture)==hand,
+            currentLocalHand(ocr[n-3].capture)==hand,
+            currentLocalHand(ocr[n].capture)==hand,
+            currentLocalHand(ocr[n+1].capture)==hand,
+            (n-2...n+2).allSatisfy({ocr[$0-1].capture.error==nil})
+        else {continue}
+
+        let candidates=ocr[n-1].capture.lines.compactMap { line -> (LocalOCRLine,String,Int)? in
+            guard line.confidence>=0.8,line.x>=0.07,line.x<=0.22,line.y>=0.01,line.y<=0.16,
+                let (player,chips)=message(line.text) else {return nil}
+            return (line,player,chips)
+        }
+        for (dealer,player,chips) in candidates {
+            let key="\(hand)|\(dealer.text)"
+            guard !seen.contains(key) else {continue}
+            // Register the first plausible sighting even when insufficient to certify:
+            // later OCR reappearance cannot be misclassified as a fresh payout.
+            seen.insert(key)
+            guard (n-2...n-1).allSatisfy({ old in
+                !ocr[old-1].capture.lines.contains(where:{$0.confidence>=0.8 && $0.text==dealer.text})
+            }) else {continue}
+            guard (n...n+2).allSatisfy({ label($0,dealer.text,dealer.x,dealer.y,0.024,0.016) != nil }) else {continue}
+            guard committed.filter({$0.hand==hand && $0.kind=="result" &&
+                (n...n+3).contains($0.frame) &&
+                $0.text=="\(player) WINNER overlay observed (payout unverified)."}).count==1 else {continue}
+            let winnerSignals=ocr[n].capture.lines.filter { $0.text=="WINNER" && $0.confidence>=0.8 }
+            guard winnerSignals.count==1, let winner=winnerSignals.first else {continue}
+            let anchorNames=ocr[n].capture.lines.filter {
+                $0.text==player && near($0,winner.x,winner.y-0.055,0.04,0.042)
+            }
+            guard anchorNames.count==1,let anchor=anchorNames.first,
+                winner.y-anchor.y >= 0.032 && winner.y-anchor.y <= 0.098 else {continue}
+            guard (n-2...n+2).allSatisfy({label($0,player,anchor.x,anchor.y) != nil}) else {continue}
+            guard (n+1...n+2).allSatisfy({
+                label($0,"WINNER",winner.x,winner.y,0.038,0.035) != nil
+            }) else {continue}
+            guard let before=amount(n-2,anchor.x,anchor.y,0.035,0.025,0.059),
+                let before2=amount(n-1,anchor.x,anchor.y,0.035,0.025,0.059),
+                let before3=amount(n,anchor.x,anchor.y,0.035,0.025,0.059),
+                let after=amount(n+1,anchor.x,anchor.y,0.035,0.025,0.059),
+                let after2=amount(n+2,anchor.x,anchor.y,0.035,0.025,0.059),
+                let pot=amount(n+1,anchor.x,anchor.y,0.065,0.06,0.13),
+                let pot2=amount(n+2,anchor.x,anchor.y,0.065,0.06,0.13),
+                abs((after-before)-pot) <= tolerance,
+                abs(before-before2) <= tolerance,
+                abs(before-before3) <= tolerance,
+                abs(after-after2) <= tolerance,
+                abs(pot-pot2) <= tolerance,
+                after>before else {continue}
+            let showdown=ocr[n-1].capture.lines.filter {
+                $0.text.hasPrefix("with ") && $0.confidence>=0.8 &&
+                abs($0.y-(dealer.y-0.017))<=0.012 && $0.x<=dealer.x
+            }
+            guard showdown.count==1,let description=showdown.first?.text,
+                (n...n+2).allSatisfy({ label($0,description,showdown[0].x,showdown[0].y,0.03,0.015) != nil }) else {continue}
+            var proof=[[String:Any]]()
+            var trusted=true
+            for f in (n-2...n+2) {
+                let key=String(format:"%06d",f)
+                let manifestURL=source.appendingPathComponent("conversion_manifest/"+key+".json")
+                var entry:[String:Any]=["frame":f,"derived_sha256":ocr[f-1].sourceFingerprint]
+                if let data=try? Data(contentsOf:manifestURL),
+                   let manifest=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+                   let derivative=manifest["derived_jpeg_sha256"] as? String,
+                   let physical=manifest["physical_jpeg_sha256"] as? String,
+                   derivative==ocr[f-1].sourceFingerprint,
+                   physical.hasPrefix("sha256:") {
+                    entry["physical_sha256"]=physical
+                    entry["physical_manifest_verified"]=true
+                } else {
+                    // Native offline replays persist derived original evidence but
+                    // do not create a new physical-display conversion manifest.
+                    // Verify their frame bytes instead of fabricating a physical hash.
+                    let jpg=source.appendingPathComponent("frames/"+key+".jpg")
+                    guard let data=try? Data(contentsOf:jpg),
+                          frameFingerprint(data)==ocr[f-1].sourceFingerprint
+                    else { trusted=false; break }
+                    entry["physical_manifest_verified"]=false
+                }
+                proof.append(entry)
+            }
+            guard trusted,proof.count==5 else {continue}
+            observed.append([
+                "hand":hand,"player":player,"amount_chips":chips,
+                "pot_type":"main","first_new_dealer_message_frame":n,
+                "dealer_message_stable_frames":[n,n+1,n+2],
+                "winner_overlay_frames":[n+1,n+2],
+                "showdown_description":String(description.dropFirst(5)).trimmingCharacters(in:CharacterSet(charactersIn:" .")),
+                "stack_before_bb":NSDecimalNumber(decimal:before).stringValue,
+                "stack_after_bb":NSDecimalNumber(decimal:after).stringValue,
+                "displayed_pot_bb":NSDecimalNumber(decimal:pot).stringValue,
+                "original_frame_hashes":proof,
+                "evidence":"DEALER_REPORTED_AND_STACK_WINNER_CORROBORATED",
+                "chip_amount_to_bb_conversion_inferred":false,
+                "full_payout_accounting_certified":false,
+                "within_frame_order_inferred":false
+            ])
+        }
+    }
+    return observed
+}
+func piDealerSettlementSidecar(_ observations:[[String:Any]],through:Int,checkpoint:String) -> [String:Any] {
+    ["schema":"PI_DEALER_REPORTED_MAIN_POT_SIDECAR_V1",
+     "through_frame":through,"source_checkpoint_sha256":checkpoint,
+     "observations":observations,"actions_added":0,"payout_events_added":0,
+     "events_rewritten":false,"original_histories_unchanged":true,
+     "stale_chat_reused_across_hands":false,"new_card_api_calls":0,
+     "full_payout_accounting_certified":false,"production_modified":false]
+}
+func piDealerSettlementAudit(input:URL,output:URL) throws {
+    let fm=FileManager.default
+    try require(!fm.fileExists(atPath:output.path),"SETTLEMENT_OUTPUT_ALREADY_EXISTS")
+    let data=try Data(contentsOf:input.appendingPathComponent("authoritative_checkpoint.json"))
+    let cp=try JSONDecoder().decode(DurableState.self,from:data)
+    try require(cp.cursor>0 && cp.cursor<=10000,"SETTLEMENT_CHECKPOINT_INVALID")
+    let ocr=try (1...cp.cursor).map { n in
+        try JSONDecoder().decode(LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(String(format:"local_ocr/%06d.json",n))))
+    }
+    let observations=piDealerMainPotObservations(ocr:ocr,committed:cp.commits.flatMap{$0.accepted},
+        through:cp.cursor,source:input)
+    try fm.createDirectory(at:output,withIntermediateDirectories:true)
+    let projection=piDealerSettlementSidecar(observations,through:cp.cursor,checkpoint:frameFingerprint(data))
+    try json(projection).write(to:output.appendingPathComponent("observed_dealer_main_pot_settlements.json"),options:.atomic)
+    print("DEALER_SETTLEMENT_AUDIT_PASS frames=\(cp.cursor) observations=\(observations.count) actions_added=0")
+}
