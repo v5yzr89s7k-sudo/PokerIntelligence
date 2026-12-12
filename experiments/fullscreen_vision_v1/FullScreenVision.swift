@@ -4491,8 +4491,59 @@ func independentFrameGroupActions(
         let foldNoShowContinuation = c.overlay == "FOLD" &&
             label(f,"FOLD") && !noShowAtSeat(ocr[f-1].capture,plate) &&
             ((f+1)...confirmed).allSatisfy({noShowAtSeat(ocr[$0-1].capture,plate)})
+        // A single pre-action card-pair detector dropout must not erase an
+        // independently executed RAISE. This route is intentionally narrower
+        // than ordinary frame-group certification and does not certify a
+        // raise-to amount or the within-frame order of a paired FOLD.
+        let certifiedPriorPairDropout: Bool = {
+            guard c.overlay == "RAISE", c.sameFrameOrderUnknown,
+                  boards[f-1].visibleBoardCount == 0,
+                  pairCount(f-2) == 0, pairCount(f-1) == 1,
+                  (f...confirmed).allSatisfy({ pairCount($0) == 1 }),
+                  label(confirmed,"RAISE"),
+                  let oldTotal = total(f-2), total(f-1) == oldTotal,
+                  let newTotal = total(f),
+                  total(f+1) == newTotal, total(confirmed) == newTotal,
+                  newTotal > oldTotal,
+                  distance(newTotal-oldTotal,before-after) <= tolerance,
+                  let prior = stack(f-1), let current = stack(f),
+                  distance(prior,before) <= tolerance,
+                  distance(current,after) <= tolerance
+            else { return false }
+            let peers = actions.filter { $0.hand == c.hand && $0.frame == f }
+            guard peers.count == 2,
+                  peers.filter({ $0.overlay == "RAISE" }).count == 1,
+                  let folded = peers.first(where: {
+                      $0.overlay == "FOLD" && $0.sameFrameOrderUnknown &&
+                      $0.beforeFrame == f-1 && $0.labelConfidence >= 0.8 &&
+                      $0.player.lowercased() != c.player.lowercased()
+                  }),
+                  plausibleACRPlayerName(folded.player),
+                  boards[(f-3)..<confirmed].allSatisfy({ $0.visibleBoardCount == 0 })
+            else { return false }
+            let other = LocalOCRLine(text:folded.player,confidence:1,x:folded.x,y:folded.y)
+            func atOther(_ n:Int) -> Int {
+                (cards[n-1].pairs + (cards[n-1].faceUpPairs ?? [])).filter {
+                    physicalCardPairAt($0,name:other)
+                }.count
+            }
+            func otherLabel(_ n:Int,_ text:String) -> Bool {
+                ocr[n-1].capture.lines.filter {
+                    $0.confidence >= 0.8 &&
+                    abs($0.x-other.x) < 0.030 &&
+                    abs($0.y-other.y) < 0.024 &&
+                    normalized($0.text) == text
+                }.count == 1
+            }
+            return [f-2,f-1].allSatisfy({ otherLabel($0,folded.player.uppercased()) && atOther($0) == 1 }) &&
+                (f...confirmed).allSatisfy({ otherLabel($0,"FOLD") && atOther($0) == 0 }) &&
+                distance(Decimal(string:folded.beforeStackBB,locale:locale) ?? -1,
+                         Decimal(string:folded.afterStackBB ?? "",locale:locale) ?? -2) <= tolerance &&
+                !ids.contains(where:{ !localWinnerSignals(ocr[$0-1].capture.lines).isEmpty })
+        }()
         guard [f-2,f-1].allSatisfy({ n in
-            label(n,c.player.uppercased()) && pairCount(n) == 1 &&
+            label(n,c.player.uppercased()) && (pairCount(n) == 1 ||
+            (n == f-2 && certifiedPriorPairDropout)) &&
                 stack(n).map { distance($0,before) <= tolerance } == true &&
                 !label(n,c.overlay)
         }), label(f,c.overlay),
@@ -4514,7 +4565,8 @@ func independentFrameGroupActions(
                       }
                   }) else { continue }
         } else {
-            guard ids.allSatisfy({ pairCount($0) == 1 }) else { continue }
+            guard ids.allSatisfy({ pairCount($0) == 1 ||
+                ($0 == f-2 && certifiedPriorPairDropout) }) else { continue }
             if c.overlay == "CHECK" {
                 guard distance(before,after) <= tolerance else { continue }
             } else {
@@ -9952,6 +10004,12 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi319-replay" {
+                try await piReplay319(
+                    URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    URL(fileURLWithPath:CommandLine.arguments[3],isDirectory:true))
+                return
+            }
             if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-identified-view-audit" {
                 try piOfflineIdentifiedHistoryAudit(
                     URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
@@ -19721,3 +19779,226 @@ func piOfflineIdentifiedHistoryAudit(_ input: URL, _ output: URL) throws {
         "frames=\(checkpoint.cursor) views=\(names.count)"
     )
 }
+
+#if os(macOS)
+// Isolated offline replay. The existing committed 52-event source remains
+// read-only. Only the newly certified physical RAISE can be added.
+func piReplay319(_ input:URL,_ output:URL) async throws {
+    let fm = FileManager.default
+    let d = JSONDecoder()
+    try require(!fm.fileExists(atPath:output.path), "REPLAY_OUTPUT_EXISTS")
+
+    let saved = try Data(
+        contentsOf:input.appendingPathComponent("authoritative_checkpoint.json")
+    )
+
+    try require(frameFingerprint(saved) ==
+        "sha256:573b483813fe2c4e4d53cec3229d1b0275dd8d50341a604b6448b7807da7f1e1",
+        "ORIGINAL_319_CHECKPOINT_CHANGED")
+
+    let original = try d.decode(DurableState.self,from:saved)
+    let oldEvents = original.commits.flatMap{$0.accepted}
+
+    try require(original.cursor == 319 && oldEvents.count == 52 &&
+        oldEvents.filter{$0.kind == "action"}.count == 36,
+        "ORIGINAL_319_EVENT_COUNTS_CHANGED")
+
+    let frames = try d.decode([Frame].self,
+        from:Data(contentsOf:input.appendingPathComponent("frames.json")))
+
+    let board = try d.decode([LocalBoardObservation].self,
+        from:Data(contentsOf:input.appendingPathComponent("local_board_observations.json")))
+
+    let cards = try d.decode([FrameCardPairs].self,
+        from:Data(contentsOf:input.appendingPathComponent("observed_card_back_pairs.json")))
+
+    try require(frames.count == 319 &&
+        board.count == 319 &&
+        cards.count == 319,
+        "ORIGINAL_319_FRAME_COUNTS_CHANGED")
+
+    for folder in ["frames","accepted","responses"] {
+        try fm.createDirectory(
+            at:output.appendingPathComponent(folder,isDirectory:true),
+            withIntermediateDirectories:true
+        )
+    }
+
+    try require(
+        setenv("PI_NATIVE_CURRENT_HAND_SHADOW_PATH",
+            output.appendingPathComponent("native_current_hand.txt").path,1)==0 &&
+        setenv("PI_CARD_API_RECEIPTS_DIRECTORY",input.path,1)==0,
+        "REPLAY_ENVIRONMENT_FAILED"
+    )
+
+    let recorder=Recorder(
+        directory:output,
+        live:output.appendingPathComponent("live.txt"),
+        verbose:false,
+        localSemanticOnly:true
+    )
+
+    try await recorder.publish()
+    var hashes=[String]()
+
+    for n in 1...319 {
+        let frame=frames[n-1]
+
+        let row=try d.decode(LocalOCRFrame.self,
+            from:Data(contentsOf:input.appendingPathComponent(
+                String(format:"local_ocr/%06d.json",n))))
+
+        let image=try Data(
+            contentsOf:input.appendingPathComponent(frame.file)
+        )
+
+        let hash=frameFingerprint(image)
+
+        try require(
+            frame.id == n &&
+            frame.file == String(format:"frames/%06d.jpg",n) &&
+            frame.width == 3456 &&
+            frame.height == 2234 &&
+            row.frame == n &&
+            row.sourceFingerprint == hash &&
+            board[n-1].frame == n &&
+            board[n-1].sourceFingerprint == hash &&
+            cards[n-1].frame == n &&
+            cards[n-1].sourceFingerprint == hash &&
+            board[n-1].hand == currentLocalHand(row.capture) &&
+            cards[n-1].hand == currentLocalHand(row.capture),
+            "REPLAY_FRAME_OWNERSHIP_FAILED_\(n)"
+        )
+
+        hashes.append(hash)
+
+        try await recorder.add(
+            image,
+            start:frame.started,
+            end:frame.captured,
+            width:frame.width,
+            height:frame.height,
+            local:row.capture,
+            boardCount:board[n-1].visibleBoardCount,
+            cardBackPairs:cards[n-1].pairs,
+            faceUpCardPairs:cards[n-1].faceUpPairs
+        )
+
+        if let problem=await recorder.failure() {
+            throw Problem("REPLAY_319_FAILED_FRAME_\(n): \(problem)")
+        }
+
+        if n%60 == 0 || n==319 {
+            print("REPLAY_319_PROGRESS=\(n)/319")
+        }
+    }
+
+    await recorder.captureDone()
+    try await recorder.finish()
+
+    let newEvents=await recorder.events
+    let status=await recorder.status()
+
+    let newCheckpoint=try Data(
+        contentsOf:output.appendingPathComponent("authoritative_checkpoint.json")
+    )
+
+    let cp=try d.decode(DurableState.self,from:newCheckpoint)
+
+    try require(
+        cp.cursor==319 &&
+        status.pending==0 &&
+        status.calls==0 &&
+        cp.commits.flatMap{$0.accepted}==newEvents,
+        "REPLAY_319_COMMITTED_STATE_INVARIANT"
+    )
+
+    let inserted=newEvents.filter {
+        event in !oldEvents.contains(event)
+    }
+
+    let validNew=inserted.count==1 &&
+        inserted[0].kind=="action" &&
+        inserted[0].basis=="inferred" &&
+        inserted[0].hand=="2887019069" &&
+        inserted[0].frame==313 &&
+        inserted[0].text=="poker5068 raises (amount unverified)." &&
+        inserted[0].evidence.hasPrefix(
+            "PHYSICAL_ACTION_BATCH_CERTIFIED; INDEPENDENT_FRAME_GROUP;") &&
+        inserted[0].evidence.contains("physical_overlay_frame=311;") &&
+        inserted[0].evidence.contains("within_frame_order=UNKNOWN;") &&
+        inserted[0].evidence.contains("amount_verification=UNKNOWN;")
+
+    var index=0
+
+    for event in newEvents where index < oldEvents.count {
+        if event == oldEvents[index] {
+            index += 1
+        }
+    }
+
+    let oldPreserved=index==oldEvents.count
+
+    let history=try String(
+        contentsOf:output.appendingPathComponent(
+            "history/hand_2887019069.txt"),
+        encoding:.utf8
+    )
+
+    let actionLine=history.contains(
+        "f311 (confirmed f313) [action/inferred] poker5068 raises (amount unverified)."
+    )
+
+    let stillUnknown=history.contains("within-frame order UNKNOWN")
+
+    let noPayoutInvented=(!newEvents.contains {
+        $0.hand=="2887018731" && $0.text.contains("251,000")
+    })
+
+    let checks:[String:Bool]=[
+        "source_319_frames_unchanged":hashes.count==319,
+        "original_events_preserved_in_order":oldPreserved,
+        "single_extra_physical_raise":validNew,
+        "new_event_count_53":newEvents.count==53,
+        "new_action_count_37":newEvents.filter{$0.kind=="action"}.count==37,
+        "new_history_contains_evidence_backed_raise":actionLine,
+        "within_frame_execution_order_unknown":stillUnknown,
+        "no_payout_invented_from_dealer_chat":noPayoutInvented,
+        "no_card_api_calls":status.calls==0
+    ]
+
+    let bad=checks.filter{!$0.value}.map{$0.key}.sorted()
+
+    let result:[String:Any]=[
+        "schema":"PI319_PHYSICAL_RAISE_CANDIDATE_REPLAY_V1",
+        "frames":319,
+        "original_checkpoint_sha256":frameFingerprint(saved),
+        "candidate_checkpoint_sha256":frameFingerprint(newCheckpoint),
+        "original_events":oldEvents.count,
+        "replay_events":newEvents.count,
+        "replay_actions":newEvents.filter{$0.kind=="action"}.count,
+        "added_events":try JSONSerialization.jsonObject(with:encoded(inserted)),
+        "all_checks":checks,
+        "failed_checks":bad,
+        "api_calls":status.calls,
+        "production_modified":false
+    ]
+
+    try json(result).write(
+        to:output.appendingPathComponent("report.canonical.json"),
+        options:.atomic
+    )
+
+    print(
+        "REPLAY_319_RESULT original=\(oldEvents.count) " +
+        "new=\(newEvents.count) " +
+        "actions=\(newEvents.filter{$0.kind=="action"}.count) " +
+        "failures=\(bad.joined(separator:","))"
+    )
+
+    try require(
+        bad.isEmpty,
+        "REPLAY_319_CANDIDATE_NOT_CERTIFIED: \(bad.joined(separator:","))"
+    )
+}
+#endif
