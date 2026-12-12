@@ -6165,6 +6165,37 @@ actor Recorder {
     }
 
 
+    // Delayed committed-action corroboration, owned by the sole Recorder.
+    // Supplements existing original-frame wager proofs without changing
+    // actions, history amounts, raise-to totals, or action order.
+    func refreshCommittedNumericContributions() {
+        guard localSemanticOnly, cursor > 0 else { return }
+
+        let limit=min(cursor,frames.count,localOCR.count)
+
+        for c in localActions where c.frame <= limit {
+            guard !recorderWagerEvidence.contains(where: {
+                $0.hand == c.hand &&
+                $0.player == c.player &&
+                $0.overlay == c.overlay &&
+                $0.toFrame == c.frame &&
+                $0.fromFrame == c.beforeFrame
+            }),
+            let proof=piCommittedStackDebit(
+                c,
+                actions:localActions,
+                ocr:localOCR,
+                frames:frames,
+                committed:events,
+                root:directory,
+                through:limit
+            )
+            else { continue }
+
+            recorderWagerEvidence.append(proof)
+        }
+    }
+
     private var roundedWagerNoteCache = [String:String]()
 
     func cachedRoundedWagerNote(_ event:Event)->String {
@@ -6399,6 +6430,7 @@ actor Recorder {
         refreshBlindEvidence()
         refreshPhysicalSeatEvidence()
         refreshRecorderWagerEvidence()
+        refreshCommittedNumericContributions()
         refreshIndependentSeatEvidence()
         if publishedSeatEvidenceThrough != cursor {
             publishedPhysicalMembership = physicalSeatEvidence(
@@ -10025,6 +10057,13 @@ struct FullScreenVision {
         setbuf(stdout, nil)
         do {
             #if os(macOS)
+            if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--pi-numeric-debit-audit" {
+                try piNativeNumericAudit(
+                    input:URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
+                    checkpointURL:URL(fileURLWithPath:CommandLine.arguments[3]),
+                    output:URL(fileURLWithPath:CommandLine.arguments[4],isDirectory:true))
+                return
+            }
             if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--pi-dealer-settlement-audit" {
                 try piDealerSettlementAudit(
                     input:URL(fileURLWithPath:CommandLine.arguments[2],isDirectory:true),
@@ -20208,4 +20247,400 @@ func piDealerSettlementAudit(input:URL,output:URL) throws {
     let projection=piDealerSettlementSidecar(observations,through:cp.cursor,checkpoint:frameFingerprint(data))
     try json(projection).write(to:output.appendingPathComponent("observed_dealer_main_pot_settlements.json"),options:.atomic)
     print("DEALER_SETTLEMENT_AUDIT_PASS frames=\(cp.cursor) observations=\(observations.count) actions_added=0")
+}
+
+// A committed-action, frame-owned read-only stack-debit projection.
+// This is a fallback inside the existing Recorder wager evidence stream.
+// It neither creates Events nor certifies call totals, bet-to or raise-to sizes.
+
+func piCommittedStackDebit(
+    _ action: LocalActionCandidate,
+    actions: [LocalActionCandidate], ocr: [LocalOCRFrame],
+    frames: [Frame], committed: [Event], root: URL, through: Int
+) -> RecorderObservedWager? {
+    let n = action.frame
+
+    guard ["CALL","BET","RAISE","ALL-IN"].contains(action.overlay),
+          action.labelConfidence >= 0.8,
+          action.beforeFrame == n-1,
+          n >= 3,
+          n <= through,
+          n <= ocr.count,
+          n <= frames.count,
+          action.beforeFingerprint != action.currentFingerprint,
+          let priorStack = Decimal(
+              string: action.beforeStackBB,
+              locale: Locale(identifier:"en_US_POSIX")
+          ),
+          let afterText = action.afterStackBB,
+          let laterStack = Decimal(
+              string: afterText,
+              locale: Locale(identifier:"en_US_POSIX")
+          ),
+          priorStack > laterStack,
+          laterStack >= 0
+    else { return nil }
+
+    let debit = priorStack - laterStack
+    let tolerance = Decimal(string:"0.01")!
+
+    guard debit > 0 else { return nil }
+
+    if let reported = action.observedStackDeltaBB {
+        guard let change = Decimal(
+            string: reported,
+            locale: Locale(identifier:"en_US_POSIX")
+        ),
+        abs(change + debit) <= tolerance
+        else { return nil }
+    }
+
+    let before = ocr[n-2]
+    let after = ocr[n-1]
+    let first = frames[n-2]
+    let second = frames[n-1]
+
+    guard before.frame == n-1,
+          after.frame == n,
+          before.sourceFingerprint == action.beforeFingerprint,
+          after.sourceFingerprint == action.currentFingerprint,
+          before.capture.error == nil,
+          after.capture.error == nil,
+          currentLocalHand(before.capture) == action.hand,
+          currentLocalHand(after.capture) == action.hand,
+          first.id == n-1,
+          second.id == n,
+          first.file == String(format:"frames/%06d.jpg",n-1),
+          second.file == String(format:"frames/%06d.jpg",n),
+          second.captured > first.captured,
+          second.captured - first.captured < 1.5,
+          actions.filter({
+              $0.hand == action.hand &&
+              $0.frame == n &&
+              ["CALL","BET","RAISE","ALL-IN"].contains($0.overlay)
+          }).count == 1
+    else { return nil }
+
+    let word: String
+
+    switch action.overlay {
+    case "CALL": word="calls"
+    case "BET": word="bets"
+    case "RAISE": word="raises"
+    case "ALL-IN": word="goes all-in"
+    default: return nil
+    }
+
+    let actionPrefix = action.player + " " + word
+
+    let eligible = committed.filter { event in
+        event.kind == "action" &&
+        event.hand == action.hand &&
+        event.frame >= n &&
+        event.frame <= n+2 &&
+        (
+            event.text == actionPrefix ||
+            event.text.hasPrefix(actionPrefix+" ") ||
+            event.text.hasPrefix(actionPrefix+" (")
+        )
+    }
+
+    guard eligible.count == 1 else { return nil }
+
+    func near(
+        _ line: LocalOCRLine,
+        _ x: Double,
+        _ y: Double,
+        _ dx: Double,
+        _ dy: Double
+    ) -> Bool {
+        line.confidence >= 0.8 &&
+        abs(line.x-x) < dx &&
+        abs(line.y-y) < dy
+    }
+
+    func unique(
+        _ lines: [LocalOCRLine],
+        _ text: String,
+        _ x: Double,
+        _ y: Double
+    ) -> Bool {
+        lines.filter {
+            $0.text == text &&
+            near($0,x,y,0.035,0.026)
+        }.count == 1
+    }
+
+    guard unique(
+        before.capture.lines,
+        action.player,
+        action.x,
+        action.y
+    ),
+    after.capture.lines.filter({
+        completedActionLabel($0.text) == action.overlay &&
+        near($0,action.x,action.y,0.035,0.026)
+    }).count == 1
+    else { return nil }
+
+    func parseBB(_ text: String) -> Decimal? {
+        let trimmed = text.trimmingCharacters(in:.whitespaces)
+
+        guard trimmed.range(
+            of: #"^[0-9]+(?:\.[0-9]{1,2})?\s*BB$"#,
+            options:[.regularExpression,.caseInsensitive]
+        ) != nil
+        else { return nil }
+
+        return Decimal(
+            string: trimmed.replacingOccurrences(
+                of:"BB",
+                with:"",
+                options:.caseInsensitive
+            ).trimmingCharacters(in:.whitespaces),
+            locale:Locale(identifier:"en_US_POSIX")
+        )
+    }
+
+    func visibleStack(_ row: LocalOCRFrame) -> Decimal? {
+        let reads = row.capture.lines.compactMap {
+            line -> Decimal? in
+            guard near(
+                line,
+                action.x,
+                action.y-0.042,
+                0.04,
+                0.030
+            ) else { return nil }
+
+            return parseBB(line.text)
+        }
+
+        return reads.count == 1 ? reads[0] : nil
+    }
+
+    guard visibleStack(before) == priorStack,
+          visibleStack(after) == laterStack
+    else { return nil }
+
+    func total(_ row: LocalOCRFrame) -> Decimal? {
+        let reads = row.capture.lines.compactMap {
+            line -> Decimal? in
+
+            guard line.confidence >= 0.8,
+                  (0.47...0.55).contains(line.x),
+                  (0.58...0.63).contains(line.y),
+                  line.text.range(
+                      of: #"^Total\s*:\s*[0-9]+(?:\.[0-9]{1,2})?\s*BB$"#,
+                      options:[.regularExpression,.caseInsensitive]
+                  ) != nil
+            else { return nil }
+
+            return parseBB(
+                line.text.replacingOccurrences(
+                    of: #"^Total\s*:\s*"#,
+                    with:"",
+                    options:.regularExpression
+                )
+            )
+        }
+
+        return reads.count == 1 ? reads[0] : nil
+    }
+
+    let totalBefore = total(before)
+    let totalAfter = total(after)
+
+    let totalIncrease: Decimal? =
+        (totalBefore != nil && totalAfter != nil)
+        ? totalAfter! - totalBefore!
+        : nil
+
+    let totalAgrees =
+        totalIncrease.map {
+            abs($0-debit) <= tolerance && $0 > 0
+        } ?? false
+
+    var wagerAgrees = false
+
+    if let wager = action.displayedWager,
+       wager.confidence >= 0.8,
+       wager.priorDisplayedWagerBB == nil,
+       let amount = Decimal(
+           string:wager.amountBB,
+           locale:Locale(identifier:"en_US_POSIX")
+       ),
+       abs(amount-debit) <= tolerance {
+
+        let witnesses = after.capture.lines.filter {
+            $0.text == wager.text &&
+            near($0,wager.x,wager.y,0.025,0.025)
+        }
+
+        wagerAgrees = witnesses.count == 1
+    }
+
+    guard totalAgrees || wagerAgrees else { return nil }
+
+    // If two independent sources disagree, do not select one.
+    if let increase = totalIncrease,
+       increase > 0 &&
+       abs(increase-debit) > tolerance {
+        return nil
+    }
+
+    for (frame,fingerprint) in [
+        (first,action.beforeFingerprint),
+        (second,action.currentFingerprint)
+    ] {
+        let url = root.appendingPathComponent(frame.file)
+
+        guard let image = try? Data(contentsOf:url),
+              frameFingerprint(image) == fingerprint
+        else { return nil }
+    }
+
+    let authority =
+        "READ_ONLY_COMMITTED_ACTION_STACK_DEBIT; " +
+        "corroborated_by=" +
+        (totalAgrees ? "TABLE_TOTAL" : "WAGER_OCR") +
+        (wagerAgrees && totalAgrees ? "+WAGER_OCR" : "") +
+        "; NO_RAISE_TO; NO_CALL_MATCHED_TOTAL; NO_EVENT_CREATED"
+
+    return RecorderObservedWager(
+        hand:action.hand,
+        player:action.player,
+        overlay:action.overlay,
+        fromFrame:n-1,
+        toFrame:n,
+        contributionBB:NSDecimalNumber(decimal:debit).stringValue,
+        fromFingerprint:action.beforeFingerprint,
+        toFingerprint:action.currentFingerprint,
+        matchedCommittedAction:true,
+        authority:authority
+    )
+}
+
+// Reuse the validator for the native offline audit and live Recorder.
+func piNativeNumericAudit(
+    input: URL,
+    checkpointURL: URL,
+    output: URL
+) throws {
+    let fm = FileManager.default
+
+    try require(
+        !fm.fileExists(atPath:output.path),
+        "NUMERIC_OUTPUT_ALREADY_EXISTS"
+    )
+
+    let original = try Data(
+        contentsOf:input.appendingPathComponent(
+            "authoritative_checkpoint.json"
+        )
+    )
+
+    let corrected = try Data(contentsOf:checkpointURL)
+
+    try require(
+        frameFingerprint(original) ==
+        "sha256:573b483813fe2c4e4d53cec3229d1b0275dd8d50341a604b6448b7807da7f1e1",
+        "NUMERIC_ORIGINAL_CHECKPOINT_CHANGED"
+    )
+
+    try require(
+        frameFingerprint(corrected) ==
+        "sha256:1947747abdcd1fd0847aa5502170fdb71bdf8635d15c2a846e90414e4732952c",
+        "NUMERIC_CORRECTED_CHECKPOINT_CHANGED"
+    )
+
+    let d = JSONDecoder()
+    let state = try d.decode(DurableState.self,from:corrected)
+
+    let index = try d.decode(
+        [Frame].self,
+        from:Data(
+            contentsOf:input.appendingPathComponent("frames.json")
+        )
+    )
+
+    let candidates = try d.decode(
+        [LocalActionCandidate].self,
+        from:Data(
+            contentsOf:input.appendingPathComponent(
+                "local_action_candidates.json"
+            )
+        )
+    )
+
+    try require(
+        state.cursor == 319 && index.count == 319,
+        "NUMERIC_FRAME_COUNT_CHANGED"
+    )
+
+    let reads = try (1...319).map { n in
+        try d.decode(
+            LocalOCRFrame.self,
+            from:Data(
+                contentsOf:input.appendingPathComponent(
+                    String(format:"local_ocr/%06d.json",n)
+                )
+            )
+        )
+    }
+
+    let events = state.commits.flatMap { $0.accepted }
+
+    try require(
+        events.count == 53 &&
+        events.filter { $0.kind == "action" }.count == 37,
+        "NUMERIC_CORRECTED_EVENT_LEDGER_CHANGED"
+    )
+
+    let matched = candidates.compactMap { action in
+        piCommittedStackDebit(
+            action,
+            actions:candidates,
+            ocr:reads,
+            frames:index,
+            committed:events,
+            root:input,
+            through:319
+        )
+    }.sorted { $0.toFrame < $1.toFrame }
+
+    try fm.createDirectory(
+        at:output,
+        withIntermediateDirectories:true
+    )
+
+    try encoded(matched).write(
+        to:output.appendingPathComponent(
+            "observed_native_wager_correlations.json"
+        ),
+        options:.atomic
+    )
+
+    let summary:[String:Any] = [
+        "schema":"PI_COMMITTED_STACK_DEBIT_NATIVE_AUDIT_V1",
+        "frames":319,
+        "original_events":52,
+        "corrected_events":53,
+        "corrected_actions":37,
+        "observed_contributions":matched.count,
+        "production_modified":false,
+        "events_created":0,
+        "api_calls":0,
+        "full_calls_or_raise_to_inferred":false
+    ]
+
+    try json(summary).write(
+        to:output.appendingPathComponent("report.json"),
+        options:.atomic
+    )
+
+    print(
+        "PI_NATIVE_NUMERIC_AUDIT_PASS frames=319 " +
+        "observed=\(matched.count) original_events=52 corrected_events=53"
+    )
 }
