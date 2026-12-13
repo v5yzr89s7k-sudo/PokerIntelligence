@@ -6359,6 +6359,33 @@ actor Recorder {
             try data.write(to:url,options:.atomic)
         }
     }
+    // A separate read-only projection of the existing durable journal.
+    // Legacy main-pot sidecar overlaps these observations; never sum them.
+    func publishSettlementLedger() throws {
+        guard localSemanticOnly && cursor > 0 else { return }
+        guard cursor <= localOCR.count, cursor <= frames.count,
+              durableCommits.last?.reading.through_frame == cursor,
+              durableCommits.flatMap({ $0.accepted }) == events else { return }
+        let fingerprints = durableCommits.flatMap { $0.sourceFingerprints }
+        let rows = piSettlementProjection(ocr: Array(localOCR.prefix(cursor)),
+            events: events, wagers: recorderWagerEvidence,
+            fingerprints: fingerprints, root: directory)
+        let data = try json([
+            "schema": "PI_RECORDER_SETTLEMENT_LEDGER_V1",
+            "through_frame": cursor,
+            "source_checkpoint_sha256": frameFingerprint(try Data(contentsOf: checkpointURL)),
+            "observations": rows,
+            "actions_added": 0,
+            "events_rewritten": false,
+            "full_payout_accounting_certified": false,
+            "chip_to_bb_conversion_inferred": false,
+            "legacy_sidecar_is_not_additive": true
+        ])
+        let url = directory.appendingPathComponent("observed_settlement_ledger.json")
+        if (try? Data(contentsOf: url)) != data {
+            try data.write(to: url, options: .atomic)
+        }
+    }
     func publishHandArchives() throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
@@ -7000,6 +7027,7 @@ actor Recorder {
         try publishLateFoldIdentitySidecar()
         try publishIdentifiedHistories()
         try publishDealerMainPotSidecar()
+        try publishSettlementLedger()
         try publishFoldReceipts(hand:observedCurrentHand)
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
@@ -21191,4 +21219,191 @@ private func piTerminalReturnFolds(
     }
 
     return result
+}
+
+private struct PISettlementRow: Codable, Equatable {
+    let hand:String; let player:String; let kind:String
+    let first_frame:Int; let confirmed_frame:Int
+    let stack_before_bb:String; let stack_after_bb:String; let stack_change_bb:String
+    let displayed_amount_bb:String; let dealer_amount_chips:Int?; let dealer_message:String?
+    let related_bet_frame:Int?; let related_fold_confirmation:Int?
+    let evidence_frames:[Int]
+}
+private func piSettlementString(_ n:Decimal)->String { NSDecimalNumber(decimal:n).stringValue }
+private func piSettlementBB(_ s:String)->Decimal? {
+    let t=s.trimmingCharacters(in:.whitespaces)
+    guard t.range(of:#"^[0-9]{1,5}(?:\.[0-9]{1,2})?\s*BB$"#,options:.regularExpression) != nil else {return nil}
+    return Decimal(string:String(t.dropLast(2)).trimmingCharacters(in:.whitespaces),locale:Locale(identifier:"en_US_POSIX"))
+}
+private func piSettlementOne<T>(_ a:[T])->T? { a.count==1 ? a[0] : nil }
+private let piSettlementTolerance=Decimal(string:"0.01")!
+private func piSettlementNear(_ a:LocalOCRLine,_ b:LocalOCRLine,_ dx:Double=0.02,_ dy:Double=0.02)->Bool {
+    abs(a.x-b.x)<dx && abs(a.y-b.y)<dy
+}
+
+private struct PISettlementAudit {
+    var o:[LocalOCRFrame]; var e:[Event]; var w:[RecorderObservedWager]
+    func lines(_ f:Int)->[LocalOCRLine] { o[f-1].capture.lines.filter{$0.confidence>=0.8} }
+    func hand(_ f:Int)->String? {
+        piSettlementOne(lines(f).compactMap{l in
+            let t=l.text.replacingOccurrences(of:" ",with:"")
+            guard t.range(of:#"^Current:[0-9]{8,12}$"#,options:.regularExpression) != nil else{return nil}
+            return String(t.dropFirst(8))
+        })
+    }
+    func same(_ r:ClosedRange<Int>,_ h:String)->Bool {
+        r.lowerBound>=1 && r.upperBound<=o.count && r.allSatisfy{hand($0)==h && o[$0-1].capture.error==nil}
+    }
+    func pot(_ f:Int)->Decimal? {
+        piSettlementOne(lines(f).compactMap{l in
+            guard abs(l.x-0.5)<0.025,abs(l.y-0.42)<0.025,l.text.hasPrefix("Pot ") else{return nil}
+            return piSettlementBB(String(l.text.dropFirst(4)))
+        })
+    }
+    func total(_ f:Int)->Decimal? {
+        piSettlementOne(lines(f).compactMap{l in
+            guard (0.47...0.55).contains(l.x),(0.58...0.63).contains(l.y),l.text.hasPrefix("Total") else{return nil}
+            let t=l.text.replacingOccurrences(of:" ",with:"").replacingOccurrences(of:#"BB[MK]?ER$"#,with:"BB",options:.regularExpression)
+            guard t.hasPrefix("Total:") else{return nil};return piSettlementBB(String(t.dropFirst(6)))
+        })
+    }
+    func name(_ f:Int,_ p:String)->LocalOCRLine? { piSettlementOne(lines(f).filter{$0.text==p}) }
+    func stack(_ f:Int,_ a:LocalOCRLine)->Decimal? {
+        piSettlementOne(lines(f).compactMap{l in
+            guard abs(l.x-a.x)<0.028,a.y-l.y>0.025,a.y-l.y<0.058 else{return nil};return piSettlementBB(l.text)
+        })
+    }
+    func chip(_ f:Int,_ a:LocalOCRLine,_ value:Decimal)->LocalOCRLine? {
+        piSettlementOne(lines(f).filter{l in (0.075...0.20).contains(hypot(l.x-a.x,l.y-a.y)) && (0.25...0.75).contains(l.y) && piSettlementBB(l.text)==value})
+    }
+    func clear(_ f:Int,_ c:LocalOCRLine)->Bool { !lines(f).contains{piSettlementNear($0,c,0.025,0.025) && piSettlementBB($0.text) != nil} }
+    func sameName(_ f:Int,_ p:String,_ a:LocalOCRLine)->Bool { name(f,p).map{piSettlementNear($0,a)} ?? false }
+    func refunds()->[PISettlementRow] {
+        var out=[PISettlementRow]()
+        for x in e where x.kind=="action" && x.evidence.hasPrefix("PHYSICAL_TERMINAL_FOLD_CERTIFIED; ") {
+            let f=x.frame-2; let h=x.hand
+            guard same((f-2)...x.frame,h),x.evidence.contains("physical_overlay_frame=\(f);"),
+                let bet=e.last(where:{$0.hand==h && $0.kind=="action" && $0.frame<f && !$0.text.hasSuffix(" folds.")}),
+                bet.text.hasSuffix(" bets (amount unverified)."),bet.frame>=2,bet.frame<f-2 else{continue}
+            let p=String(bet.text.dropLast(" bets (amount unverified).".count))
+            guard x.evidence.contains("committed bettor \(p);"),
+                let a=name(f-1,p),sameName(f-2,p,a),
+                let b=stack(f-1,a),stack(f-2,a)==b,let c=stack(f,a),c>b,
+                (f...x.frame).allSatisfy({sameName($0,p,a) && stack($0,a)==c}),
+                let old=total(f-1),let pot0=pot(f-1),old>pot0,total(f-2)==old,pot(f-2)==pot0,
+                (f...x.frame).allSatisfy({total($0)==pot0 && pot($0)==pot0}),
+                let chip0=chip(f-1,a,old-pot0),let chip1=chip(f-2,a,old-pot0),piSettlementNear(chip0,chip1),
+                (f...x.frame).allSatisfy({clear($0,chip0)}),abs(c-b-(old-pot0))<=piSettlementTolerance,
+                let debit=piSettlementOne(w.filter{$0.hand==h && $0.player==p && $0.overlay=="BET" && $0.toFrame==bet.frame && $0.matchedCommittedAction}),
+                debit.fromFrame==bet.frame-1,Decimal(string:debit.contributionBB)==c-b,
+                debit.fromFingerprint==o[bet.frame-2].sourceFingerprint,debit.toFingerprint==o[bet.frame-1].sourceFingerprint,
+                bet.evidence.contains(debit.fromFingerprint),bet.evidence.contains(debit.toFingerprint),
+                ((f-2)...x.frame).allSatisfy({x.evidence.contains("\($0):\(o[$0-1].sourceFingerprint)")}),
+                !out.contains(where:{$0.hand==h && $0.player==p && $0.first_frame==f}) else{continue}
+            out.append(PISettlementRow(hand:h,player:p,kind:"UNCALLED_RETURN",first_frame:f,confirmed_frame:x.frame,stack_before_bb:piSettlementString(b),stack_after_bb:piSettlementString(c),stack_change_bb:piSettlementString(c-b),displayed_amount_bb:piSettlementString(old-pot0),dealer_amount_chips:nil,dealer_message:nil,related_bet_frame:bet.frame,related_fold_confirmation:x.frame,evidence_frames:[bet.frame-1,bet.frame]+Array((f-2)...x.frame)))
+        }
+        return out
+    }
+    func awards(_ refunds:[PISettlementRow])->[PISettlementRow] {
+        var out=[PISettlementRow]()
+        for r in e where r.kind=="result" && r.text.hasSuffix(" WINNER overlay observed (payout unverified).") {
+            let h=r.hand, win=r.frame, p=String(r.text.dropLast(" WINNER overlay observed (payout unverified).".count))
+            // Ambiguous multi-winner/side-pot hands are deliberately withheld.
+            guard win>=6,win+1<=o.count,e.filter({$0.hand==h && $0.kind=="result"}).count==1 else{continue}
+            let prefix="Dealer: \(p) takes the "
+            var candidates=[PISettlementRow]()
+            for n in (win-3)...(win-1) {
+                guard same((n-2)...(win+1),h),let anchor=name(n-1,p),sameName(n-2,p,anchor),
+                    let b=stack(n-1,anchor),stack(n-2,anchor)==b,stack(n,anchor)==b,
+                    let c=stack(n+1,anchor),c>b,(n+1...win+1).allSatisfy({stack($0,anchor)==c}),
+                    let pot0=pot(n-1),pot(n-2)==pot0,pot0>0,
+                    (n-2...win+1).allSatisfy({total($0)==pot0}),abs(c-b-pot0)<=piSettlementTolerance,
+                    let chip0=chip(win,anchor,pot0),let chip1=chip(win+1,anchor,pot0),piSettlementNear(chip0,chip1),
+                    (win...win+1).allSatisfy({f in
+                        let winners=lines(f).filter{$0.text=="WINNER"}
+                        return winners.count==1 && abs(winners[0].x-anchor.x)<0.035 && (0.032...0.098).contains(winners[0].y-anchor.y)
+                    }) else{continue}
+                for m in lines(n) where m.text.hasPrefix(prefix) && (0.07...0.22).contains(m.x) && (0.01...0.16).contains(m.y) {
+                    let tail=String(m.text.dropFirst(prefix.count))
+                    let main=tail.hasPrefix("main pot ");let bare=tail.hasPrefix("pot ")
+                    guard main || bare else{continue}
+                    var amount=String(tail.dropFirst(main ? 9:4));if amount.hasSuffix("."){amount.removeLast()}
+                    guard amount.range(of:#"^(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)$"#,options:.regularExpression) != nil,
+                        let chips=Int(amount.replacingOccurrences(of:",",with:"")),chips>0,
+                        !(1..<n).contains(where:{f in lines(f).contains{$0.text==m.text}}),
+                        (n...win+1).allSatisfy({f in lines(f).filter{$0.text==m.text && piSettlementNear($0,m,0.024,0.016)}.count==1}) else{continue}
+                    let refund=piSettlementOne(refunds.filter{$0.hand==h && $0.player==p && $0.confirmed_frame<n && Decimal(string:$0.stack_after_bb)==b})
+                    if bare {
+                        guard let z=refund,!e.contains(where:{$0.hand==h && $0.kind=="action" && $0.frame>z.confirmed_frame && $0.frame<win}) else{continue}
+                    } else {
+                        guard let desc=piSettlementOne(lines(n).filter{$0.text.hasPrefix("with ") && abs($0.y-(m.y-0.017))<0.012 && $0.x<=m.x}),
+                            (n...win+1).allSatisfy({f in lines(f).contains{$0.text==desc.text && piSettlementNear($0,desc,0.03,0.015)}}) else{continue}
+                    }
+                    candidates.append(PISettlementRow(hand:h,player:p,kind:main ? "MAIN_POT_AWARD":"UNCONTESTED_POT_AWARD",first_frame:n,confirmed_frame:win+1,stack_before_bb:piSettlementString(b),stack_after_bb:piSettlementString(c),stack_change_bb:piSettlementString(c-b),displayed_amount_bb:piSettlementString(pot0),dealer_amount_chips:chips,dealer_message:m.text,related_bet_frame:refund?.related_bet_frame,related_fold_confirmation:refund?.confirmed_frame,evidence_frames:Array((n-2)...(win+1))))
+                }
+            }
+            if let c=piSettlementOne(candidates){out.append(c)}
+        }
+        return out
+    }
+    func rows()->[PISettlementRow] { let r=refunds();return (r+awards(r)).sorted{$0.first_frame<$1.first_frame} }
+}
+
+// No synthetic physical hash: older replays may have only derived images.
+private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
+    wagers: [RecorderObservedWager], fingerprints: [String], root: URL) -> [[String:Any]] {
+    let count = ocr.count
+    guard count > 0, fingerprints.count == count,
+          ocr.enumerated().allSatisfy({ $0.element.frame == $0.offset+1 &&
+              $0.element.sourceFingerprint == fingerprints[$0.offset] }),
+          events.allSatisfy({ (1...count).contains($0.frame) }) else { return [] }
+    let audit = PISettlementAudit(o:ocr,e:events,w:wagers.filter {
+        $0.matchedCommittedAction && (1...count).contains($0.toFrame) &&
+        $0.fromFrame == $0.toFrame-1 && $0.fromFrame >= 1
+    })
+    let rows = audit.rows()
+    var checked = [Int:[String:Any]]()
+    var output = [[String:Any]]()
+    func proof(_ f:Int) -> [String:Any]? {
+        guard (1...count).contains(f) else { return nil }
+        if let cached = checked[f] { return cached }
+        let key = String(format:"%06d",f)
+        guard let bytes = try? Data(contentsOf:root.appendingPathComponent("frames/\(key).jpg")),
+              frameFingerprint(bytes) == fingerprints[f-1] else { return nil }
+        var p:[String:Any] = ["frame":f,"derived_sha256":fingerprints[f-1],"physical_manifest_verified":false]
+        let manifest = root.appendingPathComponent("conversion_manifest/\(key).json")
+        let original = root.appendingPathComponent("physical_originals/\(key).jpg")
+        let fm = FileManager.default
+        if fm.fileExists(atPath:manifest.path) || fm.fileExists(atPath:original.path) {
+            guard let raw = try? Data(contentsOf:manifest),
+                  let m = (try? JSONSerialization.jsonObject(with:raw)) as? [String:Any],
+                  m["frame"] as? Int == f,
+                  m["derived_jpeg_sha256"] as? String == fingerprints[f-1],
+                  let physical = m["physical_jpeg_sha256"] as? String,
+                  let bytes = try? Data(contentsOf:original),
+                  frameFingerprint(bytes) == physical else { return nil }
+            p["physical_sha256"] = physical
+            p["physical_manifest_verified"] = true
+        }
+        checked[f]=p
+        return p
+    }
+    for row in rows {
+        let proofs = row.evidence_frames.compactMap { proof($0) }
+        guard proofs.count == row.evidence_frames.count else { continue }
+        // Bare pot awards must retain their verified refund dependency.
+        if row.kind == "UNCONTESTED_POT_AWARD" {
+            guard output.contains(where: {
+                $0["kind"] as? String == "UNCALLED_RETURN" &&
+                $0["hand"] as? String == row.hand &&
+                $0["player"] as? String == row.player &&
+                $0["confirmed_frame"] as? Int == row.related_fold_confirmation
+            }) else { continue }
+        }
+        guard let data = try? JSONEncoder().encode(row),
+              var item = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else { continue }
+        item["original_frame_hashes"] = proofs
+        output.append(item)
+    }
+    return output
 }
