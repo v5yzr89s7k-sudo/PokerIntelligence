@@ -21361,7 +21361,8 @@ private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
         $0.matchedCommittedAction && (1...count).contains($0.toFrame) &&
         $0.fromFrame == $0.toFrame-1 && $0.fromFrame >= 1
     })
-    let rows = audit.rows()
+    let prior = audit.rows()
+    let rows = (prior + audit.displayAwards(excluding: prior)).sorted { $0.first_frame < $1.first_frame }
     var checked = [Int:[String:Any]]()
     var output = [[String:Any]]()
     func proof(_ f:Int) -> [String:Any]? {
@@ -21406,4 +21407,82 @@ private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
         output.append(item)
     }
     return output
+}
+
+// Read-only award observation; no chip conversion or full settlement inference.
+private extension PISettlementAudit {
+    func displayAwards(excluding existing:[PISettlementRow]) -> [PISettlementRow] {
+        var out=[PISettlementRow]()
+        for r in e where r.kind == "result" && r.text.hasSuffix(" WINNER overlay observed (payout unverified).") {
+            let h=r.hand, win=r.frame, p=String(r.text.dropLast(" WINNER overlay observed (payout unverified).".count))
+            guard win>=5, win+1<=o.count,
+                  e.filter({$0.hand==h && $0.kind=="result"}).count==1,
+                  !existing.contains(where:{$0.hand==h && $0.player==p && $0.kind != "UNCALLED_RETURN"}) else {continue}
+            let candidates=(max(1,win-16)..<win).reversed().filter { hand($0)==h && name($0,p) != nil }
+            guard let aFrame=candidates.first, let a=name(aFrame,p),
+                  let older=candidates.dropFirst().first(where:{sameName($0,p,a)}),
+                  same(older...win,h) else {continue}
+            func winner(_ f:Int)->Bool {
+                let labels=lines(f).filter{$0.text=="WINNER"}
+                return labels.count==1 && abs(labels[0].x-a.x)<0.035 && (0.032...0.098).contains(labels[0].y-a.y)
+            }
+            let last=min(o.count,win+3)
+            guard let confirmation=(win..<last).first(where:{winner($0) && winner($0+1)}).map({$0+1}),
+                  same(older...confirmation,h) else {continue}
+            // Only one stable credit in the three-frame window. Its first visible
+            // frame is not a claim about the exact instant of the transfer.
+            var options=[PISettlementRow]()
+            for f in max(3,win-2)...win {
+                guard let c=stack(f,a), (f...confirmation).allSatisfy({stack($0,a)==c}),
+                      let pre=(max(2,f-4)..<f).reversed().first(where:{pot($0) != nil}),
+                      pre>=older, let pot0=pot(pre), pot0>0,
+                      let b=stack(pre,a), c>b, abs(c-b-pot0)<=piSettlementTolerance,
+                      o[pre-1].sourceFingerprint != o[f-1].sourceFingerprint,
+                      (pre..<f).allSatisfy({stack($0,a)==b || ($0==f-1 && stack($0,a)==nil && pre<f-1)}),
+                      stack(pre-1,a)==b || (pre+1<f && stack(pre+1,a)==b),
+                      (pot(pre-1)==pot0 || (total(pre)==pot0 && pre+1<=confirmation && total(pre+1)==pot0)),
+                      (pre...confirmation).allSatisfy({pot($0)==nil || pot($0)==pot0}),
+                      pot(confirmation)==nil,
+                      !e.contains(where:{$0.hand==h && $0.kind=="action" && $0.frame>pre && $0.frame<=confirmation}),
+                      (older...confirmation).allSatisfy({f in
+                          let labels=lines(f).filter{$0.text=="WINNER"};return labels.isEmpty || winner(f)
+                      }) else {continue}
+                // Collect a fresh, repeated dealer message if available. Never
+                // turn a displayed BB amount into an inferred chip amount.
+                let prefix="Dealer: \(p) takes the "
+                let messages=Set((pre...confirmation).flatMap{lines($0)}.filter{$0.text.hasPrefix(prefix) && (0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)}.map{$0.text})
+                var dealer:[(String,Int)]=[]
+                for m in messages {
+                    guard !(1...pre).contains(where:{j in lines(j).contains{$0.text==m}}),
+                          (pre...confirmation).filter({j in lines(j).filter{$0.text==m}.count==1}).count>=2 else {continue}
+                    let tail=String(m.dropFirst(prefix.count))
+                    guard let range=tail.range(of:#"^(?:main )?pot [0-9]+(?:,[0-9]{3})*(?=\.| with(?: |$)|$)"#,options:.regularExpression),
+                          let token=tail[range].split(separator:" ").last,
+                          let chips=Int(token.replacingOccurrences(of:",",with:"")),chips>0 else {continue}
+                    dealer.append((m,chips))
+                }
+                guard dealer.count<=1 else {continue}
+                // At least one corroborating Total on each side, or a fresh
+                // dealer message and a stable payout-chip read. Do not fix
+                // missing decimal points in OCR by guessing.
+                let totalBefore=(max(older,pre-1)...pre).contains{total($0)==pot0}
+                let totalAfter=(f...confirmation).contains{total($0)==pot0}
+                let stableChip:Bool = {
+                    guard let x=chip(confirmation-1,a,pot0),let y=chip(confirmation,a,pot0) else{return false}
+                    return piSettlementNear(x,y)
+                }()
+                guard (totalBefore && totalAfter) || (!dealer.isEmpty && stableChip) else {continue}
+                // A visible conflicting numeric Total at the last collected-pot
+                // frame means this is not yet a fully corroborated pot amount.
+                if let t=total(pre),t != pot0 {continue}
+                // Avoid certifying a smaller collected pot while an uncollected
+                // wager is still visible in a valid Total reading.
+                let frames=Array(min(older,pre-1)...confirmation)
+                guard same(frames[0]...confirmation,h) else {continue}
+                options.append(PISettlementRow(hand:h,player:p,kind:"POT_AWARD_DISPLAY_CORROBORATED",first_frame:f,confirmed_frame:confirmation,stack_before_bb:piSettlementString(b),stack_after_bb:piSettlementString(c),stack_change_bb:piSettlementString(c-b),displayed_amount_bb:piSettlementString(pot0),dealer_amount_chips:dealer.first?.1,dealer_message:dealer.first?.0,related_bet_frame:nil,related_fold_confirmation:nil,evidence_frames:frames))
+            }
+            if let row=piSettlementOne(options){out.append(row)}
+        }
+        return out
+    }
 }
