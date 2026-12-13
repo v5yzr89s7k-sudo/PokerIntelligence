@@ -4318,6 +4318,20 @@ func confirmedBoardStreets(
     var highest = [String: Int]()
 
     for i in 2..<rows.count {
+        if i >= 5, let h = rows[i].hand, highest[h] == 4,
+           rows[i].visibleBoardCount == 5, rows[i-1].visibleBoardCount == 0 {
+            let w = Array(rows[(i-5)...i])
+            if w.indices.allSatisfy({ w[$0].hand == h && w[$0].frame == w[0].frame+$0 }),
+               w.map({ $0.visibleBoardCount }) == [4,5,5,5,0,5],
+               Set(w[1...3].map({ $0.sourceFingerprint })).count == 1,
+               w[5].sourceFingerprint != w[1].sourceFingerprint {
+                results.append(LocalStreetVisibility(hand:h,street:"RIVER",
+                    firstEvidenceFrame:w[1].frame,confirmedFrame:w[5].frame,
+                    imageFingerprints:[w[1],w[3],w[5]].map { $0.sourceFingerprint }))
+                highest[h] = 5
+                continue
+            }
+        }
         let triple = Array(rows[(i-2)...i])
         let count = triple[2].visibleBoardCount
 
@@ -4391,7 +4405,7 @@ func independentFrameGroupActions(
     actions: [LocalActionCandidate], ocr: [LocalOCRFrame],
     boards: [LocalBoardObservation], cards: [FrameCardPairs],
     frames: [Frame], committed: [Event], root: URL,
-    firstConfirmation: Int, lastConfirmation: Int
+    firstConfirmation: Int, lastConfirmation: Int, closing: Bool = false
 ) -> [Event] {
     guard ocr.count == boards.count, boards.count == cards.count,
           cards.count == frames.count, firstConfirmation <= lastConfirmation,
@@ -4432,7 +4446,9 @@ func independentFrameGroupActions(
     }
     var output = [Event]()
     for c in actions where c.sameFrameOrderUnknown && c.labelConfidence >= 0.8 {
-        let f = c.frame, confirmed = f+2
+        let f = c.frame
+        let tail = closing && f+1 == lastConfirmation && c.overlay == "FOLD"
+        let confirmed = tail ? f+1 : f+2
         guard confirmed >= firstConfirmation, confirmed <= lastConfirmation,
               f >= 3, c.beforeFrame == f-1,
               plausibleACRPlayerName(c.player),
@@ -4454,7 +4470,22 @@ func independentFrameGroupActions(
         let ids = Array((f-2)...confirmed)
         let street = boards[f-1].visibleBoardCount
         let boardCounts = ids.map { boards[$0-1].visibleBoardCount }
-        guard independentFrameGroupBoardProgressionIsCausal(boardCounts),
+        if tail {
+            let peers = actions.filter { $0.hand == c.hand && $0.frame == f }
+            guard peers.count == 2, Set(peers.map { $0.player }).count == 2,
+                  peers.allSatisfy({ $0.sameFrameOrderUnknown && $0.overlay == "FOLD" }),
+                  boardCounts == [0,0,0,0], let pot = total(f-1),
+                  ids.allSatisfy({ total($0) == pot }),
+                  [f-2,f-1].allSatisfy({ cards[$0-1].pairs.count == 2 &&
+                      cards[$0-1].faceUpPairs?.count == 1 }),
+                  [f,f+1].allSatisfy({ cards[$0-1].pairs.count == 1 &&
+                      (cards[$0-1].faceUpPairs ?? []).isEmpty }),
+                  let kept = cards[f].pairs.first,
+                  ids.allSatisfy({ n in cards[n-1].pairs.contains {
+                      abs($0.x-kept.x) < 0.018 && abs($0.y-kept.y) < 0.018
+                  } }) else { continue }
+        }
+        guard (tail || independentFrameGroupBoardProgressionIsCausal(boardCounts)),
         ids.allSatisfy({ n in
             let o = ocr[n-1], b = boards[n-1], p = cards[n-1]
             return o.frame == n && o.capture.error == nil &&
@@ -4553,6 +4584,9 @@ func independentFrameGroupActions(
                 (foldNoShowContinuation && n>f || !noShowAtSeat(ocr[n-1].capture,plate))
         }) else { continue }
 
+        if tail && (foldNoShowContinuation || pairCount(f) != 0 || !label(f+1,"FOLD")) {
+            continue
+        }
         if c.overlay == "FOLD" {
             guard distance(before,after) <= tolerance,
                   pairCount(f+1) == 0, pairCount(confirmed) == 0,
@@ -4633,7 +4667,7 @@ func independentFrameGroupActions(
         let proof = prefix + "INDEPENDENT_FRAME_GROUP; actor=\(c.player); action=\(c.overlay); " +
             "physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
             "within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
-            "new_completed_overlay_and_own_stack_and_cards_checked; " +
+            (tail ? "end_of_capture_pair; " : "") + "new_completed_overlay_and_own_stack_and_cards_checked; " +
             "observed_stack=\(before)->\(after) BB; " + amountProof + streetContinuationProof +
             (foldNoShowContinuation ? "explicit_FOLD_precedes_DONT_SHOW; " : "") +
             "original fingerprints: " + ids.map { ocr[$0-1].sourceFingerprint }.joined(separator:",")
@@ -4648,7 +4682,7 @@ func independentFrameGroupActions(
 }
 
 func independentFrameGroupNote(_ event: Event) -> String {
-    guard event.evidence.contains("INDEPENDENT_FRAME_GROUP;") else { return "" }
+    guard !event.evidence.contains("end_of_capture_pair; "), event.evidence.contains("INDEPENDENT_FRAME_GROUP;") else { return "" }
     func field(_ name: String) -> String? {
         guard let range = event.evidence.range(of:name+"=") else { return nil }
         return String(event.evidence[range.upperBound...].prefix(while:{ $0 != ";" }))
@@ -7137,7 +7171,7 @@ actor Recorder {
         let frameGroupActions = independentFrameGroupActions(
             actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
             frames:frames,committed:events,root:directory,
-            firstConfirmation:first,lastConfirmation:last)
+            firstConfirmation:first,lastConfirmation:last,closing:finishedCapture)
         let unresolvedSeatActions = unresolvedNumericSeatActions(
             ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,
             committed:events,root:directory,firstConfirmation:first,lastConfirmation:last)
@@ -14438,7 +14472,7 @@ func corroboratedPhysicalPreflopFolds(
 
 func physicalPreflopFoldOrderNote(_ event: Event) -> String {
     guard (event.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") ||
-           event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ")),
+           event.evidence.contains("end_of_capture_pair; ") || event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; ")),
           event.evidence.contains("within_frame_order=UNKNOWN") else { return "" }
     return " [physical fold confirmed; within-frame order UNKNOWN; display order is not execution order]"
 }
@@ -20788,7 +20822,7 @@ private func piTotalLabel(_ c:LocalOCRCapture) -> String? {
 }
 
 private func piReadTotal(_ c:LocalOCRCapture) -> Decimal? {
-    guard let s = piTotalLabel(c),
+    guard let s = piTotalLabel(c)?.replacingOccurrences(of:#"BB[MK]ER$"#,with:"BBER",options:.regularExpression),
           s.range(of:#"^Total:[0-9]{1,2}(?:\.[0-9]{1,2}|,[0-9]{2})?BB(?:ER)?$"#,
                   options:.regularExpression) != nil else { return nil }
     return physicalSeatNumber(String(s.dropFirst(6))
