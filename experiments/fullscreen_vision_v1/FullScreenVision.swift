@@ -6194,6 +6194,14 @@ actor Recorder {
 
             recorderWagerEvidence.append(proof)
         }
+        for e in events where e.kind == "action" && e.evidence.hasPrefix("PHYSICAL_SEAT_ACTION_CERTIFIED;") {
+            let f = evidenceBackedDisplayFrame(e)
+            guard e.frame <= limit, !recorderWagerEvidence.contains(where: { $0.toFrame == f }),
+                  !localActions.contains(where: { $0.frame == f && ["BET","RAISE","CALL","ALL-IN"].contains($0.overlay) }),
+                  let proof = piSeatDebit(e,f,localOCR,frames,directory)
+            else { continue }
+            recorderWagerEvidence.append(proof)
+        }
     }
 
     private var roundedWagerNoteCache = [String:String]()
@@ -6391,6 +6399,9 @@ actor Recorder {
                 return a == b ? x.offset < y.offset : a < b
             }
             if ordered.isEmpty { lines.append("No committed events in this segment.") }
+            var readable = ["HAND \(hand) | Recorded actions",lines[1],
+                "Stack debit measures chips removed at this action. Totals remain unverified.",""]
+            readable += lines.dropFirst(7)
             for item in ordered {
                 let e = item.element
                 let physical = evidenceBackedDisplayFrame(e)
@@ -6416,9 +6427,22 @@ actor Recorder {
                     "\(timing) [\(e.kind)/\(e.basis)] " +
                     "\(e.text)\(exactNote)\(roundedNote)\(blindCompletionNote)\(physicalPreflopFoldOrderNote(e))\(independentFrameGroupNote(e))"
                 )
+                if e.kind != "action_episode", let row = lines.last {
+                    let extra = piDebitNote(e,row,accepted,recorderWagerEvidence,localActions,cursor)
+                    let name = piLateIdentityArchiveNote(e,members:publishedPhysicalMembership,
+                        ocr:localOCR,cards:localCardBacks,through:cursor)
+                    readable.append(row + extra + name)
+                }
                 lines.append("  evidence: \(e.evidence)")
             }
             try update("hand_\(hand).txt",Data((lines.joined(separator:"\n")+"\n").utf8))
+            let viewFolder = directory.appendingPathComponent("history_readable",isDirectory:true)
+            try FileManager.default.createDirectory(at:viewFolder,withIntermediateDirectories:true)
+            let viewFile = viewFolder.appendingPathComponent("hand_\(hand).txt")
+            let viewData = Data((readable.joined(separator:"\n")+"\n").utf8)
+            if (try? Data(contentsOf:viewFile)) != viewData {
+                try viewData.write(to:viewFile,options:.atomic)
+            }
         }
         let index = HandArchiveIndex(version:1,cursor:cursor,
             committedEvents:events.count,hands:entries)
@@ -6760,9 +6784,9 @@ actor Recorder {
                             localActions,localOCR,through:cursor
                         )
 
-                    let note = exactNote.isEmpty
-                        ? cachedRoundedWagerNote(event)
-                        : exactNote
+                    let prior = exactNote.isEmpty ? cachedRoundedWagerNote(event) : exactNote
+                    let note = prior + piDebitNote(event,event.text+prior,accepted,
+                        recorderWagerEvidence,localActions,cursor)
                     let physical = evidenceBackedDisplayFrame(event)
 
                     if physical != event.frame {
@@ -20480,7 +20504,27 @@ func piCommittedStackDebit(
         wagerAgrees = witnesses.count == 1
     }
 
-    guard totalAgrees || wagerAgrees else { return nil }
+    var source = totalAgrees ? "TABLE_TOTAL" : "WAGER_OCR"
+    if !totalAgrees && !wagerAgrees {
+        guard totalIncrease == nil,
+              eligible[0].evidence.contains(action.beforeFingerprint),
+              eligible[0].evidence.contains(action.currentFingerprint),
+              let start = piReadTotal(before.capture)
+        else { return nil }
+        if let end = piReadTotal(after.capture) {
+            guard end > start, abs(end-start-debit) <= tolerance else { return nil }
+            source = "TOTAL_OCR"
+        } else {
+            guard action.overlay == "CALL", eligible[0].frame == n+2,
+                  let chip = piChip(after.capture,action.x,action.y),
+                  piClear(before.capture,chip), let value = physicalSeatNumber(chip.text),
+                  abs(value-debit) <= tolerance,
+                  let pot = piCollectedPot(after.capture),
+                  pot > start, abs(pot-start-debit) <= tolerance,
+                  abs(pot-start-value) <= tolerance else { return nil }
+            source = "POT_AND_NEW_CHIP"
+        }
+    }
 
     // If two independent sources disagree, do not select one.
     if let increase = totalIncrease,
@@ -20503,7 +20547,7 @@ func piCommittedStackDebit(
     let authority =
         "READ_ONLY_COMMITTED_ACTION_STACK_DEBIT; " +
         "corroborated_by=" +
-        (totalAgrees ? "TABLE_TOTAL" : "WAGER_OCR") +
+        source +
         (wagerAgrees && totalAgrees ? "+WAGER_OCR" : "") +
         "; NO_RAISE_TO; NO_CALL_MATCHED_TOTAL; NO_EVENT_CREATED"
 
@@ -20642,5 +20686,236 @@ func piNativeNumericAudit(
     print(
         "PI_NATIVE_NUMERIC_AUDIT_PASS frames=319 " +
         "observed=\(matched.count) original_events=52 corrected_events=53"
+    )
+}
+
+func piDebitNote(_ e:Event,_ line:String,_ accepted:[Event],
+    _ rows:[RecorderObservedWager],_ candidates:[LocalActionCandidate],_ cursor:Int) -> String {
+
+    guard e.kind == "action", e.frame <= cursor,
+          !line.lowercased().contains("stack debit"),
+          !line.contains("OBSERVED CONTRIBUTION")
+    else { return "" }
+
+    let verbs = [
+        "CALL":"calls",
+        "BET":"bets",
+        "RAISE":"raises",
+        "ALL-IN":"goes all-in"
+    ]
+
+    let matches = rows.filter { w in
+        let n = w.toFrame
+
+        guard w.matchedCommittedAction,
+              w.hand == e.hand,
+              w.authority.hasPrefix("READ_ONLY_COMMITTED_ACTION_STACK_DEBIT;"),
+              w.authority.hasSuffix("NO_RAISE_TO; NO_CALL_MATCHED_TOTAL; NO_EVENT_CREATED"),
+              n > 1,
+              w.fromFrame == n-1,
+              n <= e.frame,
+              e.frame <= n+2,
+              n == e.frame ||
+                e.evidence.contains("physical_overlay_frame=\(n);") ||
+                e.evidence.contains("; action_frame=\(n);"),
+              let verb = verbs[w.overlay],
+              e.text.hasPrefix(w.player+" "+verb+" "),
+              w.fromFingerprint != w.toFingerprint,
+              e.evidence.contains(w.fromFingerprint),
+              e.evidence.contains(w.toFingerprint)
+        else { return false }
+
+        return true
+    }
+
+    guard matches.count == 1,
+          let w = matches.first
+    else { return "" }
+
+    let owners = accepted.filter {
+        $0.kind == "action" &&
+        $0.hand == e.hand &&
+        $0.text == e.text &&
+        $0.evidence.contains(w.fromFingerprint) &&
+        $0.evidence.contains(w.toFingerprint)
+    }
+
+    let actions = candidates.filter {
+        $0.hand == w.hand &&
+        $0.player == w.player &&
+        $0.overlay == w.overlay &&
+        $0.beforeFrame == w.fromFrame &&
+        $0.frame == w.toFrame &&
+        $0.beforeFingerprint == w.fromFingerprint &&
+        $0.currentFingerprint == w.toFingerprint
+    }
+
+    if w.authority.contains("corroborated_by=PHYSICAL_SEAT_CHIP;") {
+        let bound = owners.filter { $0.frame == w.toFrame+2 && evidenceBackedDisplayFrame($0) == w.toFrame }
+        guard bound.count == 1, bound.first == e, actions.isEmpty,
+              e.evidence.hasPrefix("PHYSICAL_SEAT_ACTION_CERTIFIED;"),
+              piUnresolvedField(e,"actor=") == w.player,
+              piUnresolvedField(e,"action=") == w.overlay,
+              e.frame == w.toFrame+2 else { return "" }
+        return " [Stack debit \(w.contributionBB) BB, frames \(w.fromFrame)-\(w.toFrame)]"
+    }
+    let loc = Locale(identifier:"en_US_POSIX")
+
+    guard owners.count == 1,
+          owners.first == e,
+          actions.count == 1,
+          let c = actions.first,
+          let end = c.afterStackBB,
+          let a = Decimal(string:c.beforeStackBB,locale:loc),
+          let b = Decimal(string:end,locale:loc),
+          let d = Decimal(string:w.contributionBB,locale:loc),
+          b >= 0,
+          d > 0,
+          a-b == d
+    else { return "" }
+
+    return " [Stack debit \(w.contributionBB) BB, frames \(w.fromFrame)-\(w.toFrame)]"
+}
+
+private func piTotalLabel(_ c:LocalOCRCapture) -> String? {
+    let a = c.lines.filter {
+        (0.47...0.55).contains($0.x) &&
+        (0.58...0.63).contains($0.y) &&
+        $0.text.hasPrefix("Total")
+    }
+    guard a.count == 1, a[0].confidence >= 0.8 else { return nil }
+    return a[0].text.replacingOccurrences(of:" ",with:"")
+}
+
+private func piReadTotal(_ c:LocalOCRCapture) -> Decimal? {
+    guard let s = piTotalLabel(c),
+          s.range(of:#"^Total:[0-9]{1,2}(?:\.[0-9]{1,2}|,[0-9]{2})?BB(?:ER)?$"#,
+                  options:.regularExpression) != nil else { return nil }
+    return physicalSeatNumber(String(s.dropFirst(6))
+        .replacingOccurrences(of:"ER",with:"")
+        .replacingOccurrences(of:",",with:"."))
+}
+
+private func piCollectedPot(_ c:LocalOCRCapture) -> Decimal? {
+    let a = c.lines.filter {
+        abs($0.x-0.50) < 0.02 &&
+        abs($0.y-0.42) < 0.022 &&
+        $0.text.hasPrefix("Pot ")
+    }
+    guard a.count == 1, a[0].confidence >= 0.8,
+          a[0].text.range(of:#"^Pot [0-9]{1,2}\.[0-9]{2} BB$"#,
+                          options:.regularExpression) != nil,
+          piTotalLabel(c) == "Total:" + a[0].text.filter({ $0.isNumber }) + "BBER"
+    else { return nil }
+    return physicalSeatNumber(String(a[0].text.dropFirst(4)))
+}
+
+private func piChip(_ c:LocalOCRCapture,_ x:Double,_ y:Double) -> LocalOCRLine? {
+    let a = c.lines.filter { l in
+        (0.075...0.20).contains(hypot(l.x-x,l.y-y)) &&
+        (0.25...0.75).contains(l.y) &&
+        physicalSeatNumber(l.text) != nil
+    }
+    return a.count == 1 && a[0].confidence >= 0.8 ? a[0] : nil
+}
+
+private func piClear(_ c:LocalOCRCapture,_ chip:LocalOCRLine) -> Bool {
+    !c.lines.contains {
+        abs($0.x-chip.x) < 0.025 &&
+        abs($0.y-chip.y) < 0.025 &&
+        physicalSeatNumber($0.text) != nil
+    }
+}
+
+private func piSeatDebit(
+    _ e:Event,_ f:Int,_ o:[LocalOCRFrame],
+    _ frames:[Frame],_ root:URL
+) -> RecorderObservedWager? {
+
+    guard f >= 3, e.frame == f+2,
+          e.frame <= min(o.count,frames.count),
+          piUnresolvedField(e,"identity=") == "NAME_UNRESOLVED",
+          let seat = piUnresolvedField(e,"physical_seat_id="),
+          let player = piUnresolvedField(e,"actor="),
+          player == "UNKNOWN_"+seat,
+          let label = piUnresolvedField(e,"action="),
+          ["BET","RAISE"].contains(label),
+          let token = piUnresolvedField(e,"observed_nameplate_token=")
+    else { return nil }
+
+    let parts = seat.split(separator:"_")
+    guard parts.count == 3,
+          let ix = Double(String(parts[1])),
+          let iy = Double(String(parts[2]))
+    else { return nil }
+
+    let x = ix/10000
+    let y = iy/10000
+    let tol = Decimal(string:"0.01")!
+
+    guard let chip = piChip(o[f-1].capture,x,y),
+          let value = physicalSeatNumber(chip.text),
+          value > 0
+    else { return nil }
+
+    var stacks = [Decimal]()
+
+    for i in (f-2)...(f+2) {
+        let row = o[i-1]
+        let c = row.capture
+        let file = frames[i-1]
+
+        guard row.frame == i,
+              file.id == i,
+              file.file == String(format:"frames/%06d.jpg",i),
+              c.error == nil,
+              currentLocalHand(c) == e.hand,
+              e.evidence.contains("\(i):\(row.sourceFingerprint)"),
+              let plate = piUnresolvedPlate(c,x,y),
+              let stack = piUnresolvedStack(c,plate),
+              stack >= 0,
+              let bytes = try? Data(contentsOf:root.appendingPathComponent(file.file)),
+              frameFingerprint(bytes) == row.sourceFingerprint
+        else { return nil }
+
+        if i < f {
+            guard plate.text == token, piClear(c,chip)
+            else { return nil }
+        } else {
+            guard completedActionLabel(plate.text) == label,
+                  let l = piChip(c,x,y),
+                  abs(l.x-chip.x) < 0.015,
+                  abs(l.y-chip.y) < 0.015,
+                  physicalSeatNumber(l.text) == value
+            else { return nil }
+        }
+        stacks.append(stack)
+    }
+
+    let d = stacks[1]-stacks[2]
+    let dt = frames[f-1].captured-frames[f-2].captured
+
+    guard d > 0,
+          abs(d-value) <= tol,
+          dt > 0, dt < 1.5,
+          stacks[0] == stacks[1],
+          stacks[2] == stacks[3],
+          stacks[3] == stacks[4],
+          piUnresolvedField(e,"observed_stack=") == "\(stacks[1])->\(stacks[2]) BB",
+          o[f-2].sourceFingerprint != o[f-1].sourceFingerprint
+    else { return nil }
+
+    if let a = piReadTotal(o[f-2].capture),
+       let b = piReadTotal(o[f-1].capture),
+       b <= a || abs(b-a-d) > tol { return nil }
+
+    return RecorderObservedWager(
+        hand:e.hand,player:player,overlay:label,
+        fromFrame:f-1,toFrame:f,
+        contributionBB:NSDecimalNumber(decimal:d).stringValue,
+        fromFingerprint:o[f-2].sourceFingerprint,
+        toFingerprint:o[f-1].sourceFingerprint,
+        matchedCommittedAction:true,
+        authority:"READ_ONLY_COMMITTED_ACTION_STACK_DEBIT; corroborated_by=PHYSICAL_SEAT_CHIP; NO_RAISE_TO; NO_CALL_MATCHED_TOTAL; NO_EVENT_CREATED"
     )
 }
