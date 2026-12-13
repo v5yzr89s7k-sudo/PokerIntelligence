@@ -7231,7 +7231,8 @@ actor Recorder {
                 )
             }
 
-        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + settlementAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds + unresolvedSeatActions).sorted { a,b in
+        let terminalReturnFolds = piTerminalReturnFolds(actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,committed:events,root:directory,first:first,last:last)
+        let accepted = (acceptedActions + unorderedEpisodes + winnerEvents + streetEvents + promotedRapidFolds + recoveredOpening + mixedActions + laggedBlindFolds + namedOpening + confirmedAllIns + riverAllIns + settlementAllIns + fiveFrameAllIns + staggeredFolds + physicalPreflopFolds + frameGroupActions + physicalSeatFolds + unresolvedSeatActions + terminalReturnFolds).sorted { a,b in
             if a.frame != b.frame { return a.frame < b.frame }
             if a.kind == "action" && b.kind == "action" &&
                 a.evidence.contains("PHYSICAL_PREFLOP_FOLD_CERTIFIED") &&
@@ -16495,6 +16496,7 @@ func evidenceBackedDisplayFrame(_ event: Event) -> Int {
            event.evidence.hasPrefix("DELAYED_OCR_SEAT_IDENTITY_FOLD_RECONCILED; ") ||
            event.evidence.hasPrefix("PHYSICAL_ACTION_BATCH_CERTIFIED; ") ||
            event.evidence.hasPrefix("PHYSICAL_SEAT_ACTION_CERTIFIED; ") ||
+           event.evidence.hasPrefix("PHYSICAL_TERMINAL_FOLD_CERTIFIED; ") ||
            event.evidence.hasPrefix("PHYSICAL_SEAT_FOLD_CERTIFIED; "))
     else { return event.frame }
 
@@ -20952,4 +20954,241 @@ private func piSeatDebit(
         matchedCommittedAction:true,
         authority:"READ_ONLY_COMMITTED_ACTION_STACK_DEBIT; corroborated_by=PHYSICAL_SEAT_CHIP; NO_RAISE_TO; NO_CALL_MATCHED_TOTAL; NO_EVENT_CREATED"
     )
+}
+
+// A last-opponent river fold may skip the FOLD overlay. Require the
+// independently committed bet, disappearance of its chip and full return,
+// last opponent's card loss, retained bettor cards, and stable same-hand pot.
+// DON'T SHOW is corroboration only. Do not infer a payout from this route.
+private func piTerminalReturnFolds(
+    actions:[LocalActionCandidate], ocr:[LocalOCRFrame],
+    boards:[LocalBoardObservation], cards:[FrameCardPairs], frames:[Frame],
+    committed:[Event], root:URL, first:Int, last:Int
+) -> [Event] {
+    guard first <= last, last >= 5, last <= frames.count,
+          frames.count == ocr.count, ocr.count == boards.count,
+          boards.count == cards.count else { return [] }
+
+    let tol = Decimal(string:"0.01")!
+
+    func capture(_ n:Int) -> LocalOCRCapture {
+        ocr[n-1].capture
+    }
+
+    func pot(_ n:Int) -> Decimal? {
+        let lines = capture(n).lines.filter {
+            $0.confidence >= 0.8 &&
+            abs($0.x-0.50) < 0.025 &&
+            abs($0.y-0.42) < 0.025 &&
+            $0.text.hasPrefix("Pot ")
+        }
+
+        guard lines.count == 1 else { return nil }
+
+        return physicalSeatNumber(
+            String(lines[0].text.dropFirst(4))
+        )
+    }
+
+    func name(
+        _ n:Int,_ p:String,_ x:Double,_ y:Double
+    ) -> LocalOCRLine? {
+
+        let a = capture(n).lines.filter {
+            $0.text == p &&
+            $0.confidence >= 0.8 &&
+            abs($0.x-x) < 0.018 &&
+            abs($0.y-y) < 0.018
+        }
+
+        return a.count == 1 ? a[0] : nil
+    }
+
+    func owns(_ n:Int,_ p:LocalOCRLine) -> Bool {
+        (cards[n-1].faceUpPairs ?? []).contains {
+            physicalCardPairAt($0,name:p)
+        }
+    }
+
+    var result = [Event]()
+
+    for confirm in max(5,first)...last {
+
+        let f = confirm-2
+        let before = f-1
+        let ids = Array((f-2)...confirm)
+
+        guard let hand = currentLocalHand(capture(before)),
+              ids.allSatisfy({ n in
+                  ocr[n-1].frame == n &&
+                  frames[n-1].id == n &&
+                  boards[n-1].frame == n &&
+                  cards[n-1].frame == n &&
+                  capture(n).error == nil &&
+                  currentLocalHand(capture(n)) == hand &&
+                  boards[n-1].hand == hand &&
+                  cards[n-1].hand == hand &&
+                  boards[n-1].visibleBoardCount == 5 &&
+                  boards[n-1].sourceFingerprint ==
+                    ocr[n-1].sourceFingerprint &&
+                  cards[n-1].sourceFingerprint ==
+                    ocr[n-1].sourceFingerprint &&
+                  localWinnerSignals(capture(n).lines).isEmpty
+              }),
+              cards[before-1].pairs.count == 1,
+              cards[f-3].pairs.count == 1,
+              (f...confirm).allSatisfy({
+                  cards[$0-1].pairs.isEmpty
+              }),
+              let pair = cards[before-1].pairs.first
+        else { continue }
+
+        let names = capture(before).lines.filter {
+            $0.confidence >= 0.8 &&
+            plausibleACRPlayerName($0.text) &&
+            physicalCardPairAt(pair,name:$0) &&
+            piUnresolvedStack(capture(before),$0) != nil
+        }
+
+        guard names.count == 1,
+              let loser = names.first,
+              let l0 = name(f-2,loser.text,loser.x,loser.y),
+              physicalCardPairAt(cards[f-3].pairs[0],name:l0),
+              let ls = piUnresolvedStack(capture(before),loser),
+              piUnresolvedStack(capture(f-2),l0) == ls,
+              (f...confirm).allSatisfy({ n in
+
+                  guard let plate = piUnresolvedPlate(
+                      capture(n),loser.x,loser.y
+                  ) else { return false }
+
+                  return noShowAtSeat(capture(n),loser) &&
+                      piUnresolvedStack(capture(n),plate) == ls &&
+                      !owns(n,loser)
+
+              })
+        else { continue }
+
+        let prior = committed.filter {
+            $0.hand == hand && $0.frame < f
+        }
+
+        guard !prior.contains(where:{
+                  $0.kind == "result"
+              }),
+              !committed.contains(where:{
+                  $0.hand == hand &&
+                  $0.kind == "action" &&
+                  $0.text == "\(loser.text) folds."
+              }),
+              let bet = prior.last(where:{
+                  $0.kind == "action" &&
+                  !$0.text.hasSuffix(" folds.")
+              }),
+              bet.text.hasSuffix(" bets (amount unverified).")
+        else { continue }
+
+        let bettor = String(
+            bet.text.dropLast(
+                " bets (amount unverified).".count
+            )
+        )
+
+        let bets = actions.filter {
+            $0.hand == hand &&
+            $0.overlay == "BET" &&
+            $0.player == bettor &&
+            $0.frame == evidenceBackedDisplayFrame(bet)
+        }
+
+        guard bets.count == 1,
+              let b = bets.first,
+              b.frame >= 2,
+              b.frame < f-2,
+              boards[b.frame-1].visibleBoardCount == 5,
+              bet.evidence.contains(b.beforeFingerprint),
+              bet.evidence.contains(b.currentFingerprint),
+              let start = Decimal(string:b.beforeStackBB),
+              let raw = b.afterStackBB,
+              let paid = Decimal(string:raw),
+              start > paid,
+              let hero = name(before,bettor,b.x,b.y),
+              let hero0 = name(f-2,bettor,b.x,b.y),
+              owns(before,hero),
+              owns(f-2,hero0),
+              owns(f,hero),
+              owns(confirm,hero),
+              piUnresolvedStack(capture(before),hero) == paid,
+              piUnresolvedStack(capture(f-2),hero0) == paid,
+
+              (f...confirm).allSatisfy({ n in
+
+                  guard let h = name(n,bettor,b.x,b.y)
+                  else { return false }
+
+                  return piUnresolvedStack(capture(n),h) == start
+              }),
+
+              let chip = piChip(capture(before),hero.x,hero.y),
+              let amount = physicalSeatNumber(chip.text),
+              amount > 0,
+              abs(start-paid-amount) <= tol,
+              let oldTotal = piReadTotal(capture(before)),
+              let collected = pot(before),
+              abs(oldTotal-collected-amount) <= tol,
+              piReadTotal(capture(f-2)) == oldTotal,
+              pot(f-2) == collected,
+
+              piChip(capture(f-2),hero.x,hero.y).flatMap({
+                  physicalSeatNumber($0.text)
+              }) == amount,
+
+              (f...confirm).allSatisfy({ n in
+                  piReadTotal(capture(n)) == collected &&
+                  pot(n) == collected &&
+                  piClear(capture(n),chip)
+              })
+        else { continue }
+
+        guard ocr[before-1].sourceFingerprint !=
+                  ocr[f-1].sourceFingerprint,
+
+              ids.allSatisfy({ n in
+
+                  let file = frames[n-1]
+
+                  guard file.file ==
+                          String(format:"frames/%06d.jpg",n),
+                        let bytes = try? Data(
+                            contentsOf:root.appendingPathComponent(
+                                file.file
+                            )
+                        )
+                  else { return false }
+
+                  return frameFingerprint(bytes) ==
+                      ocr[n-1].sourceFingerprint
+              }),
+
+              !result.contains(where:{
+                  $0.hand == hand &&
+                  $0.text == "\(loser.text) folds."
+              })
+        else { continue }
+
+        let proof = ids.map {
+            "\($0):\(ocr[$0-1].sourceFingerprint)"
+        }.joined(separator:",")
+
+        result.append(Event(
+            frame:confirm,
+            hand:hand,
+            kind:"action",
+            basis:"inferred",
+            text:"\(loser.text) folds.",
+            evidence:"PHYSICAL_TERMINAL_FOLD_CERTIFIED; physical_overlay_frame=\(f); last opponent card loss; same-hand nameplate and unchanged stack; committed bettor \(bettor); uncalled return stack increase \(start-paid) BB; displayed chip and Total decrease \(amount) BB; payout NOT certified; original fingerprints: \(proof)"
+        ))
+    }
+
+    return result
 }
