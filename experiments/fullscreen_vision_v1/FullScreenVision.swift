@@ -21461,7 +21461,43 @@ private extension PISettlementAudit {
                           let chips=Int(token.replacingOccurrences(of:",",with:"")),chips>0 else {continue}
                     dealer.append((m,chips))
                 }
-                guard dealer.count<=1 else {continue}
+                // If OCR changes an older name (O/0), establish freshness from
+                // the newest chat slot and the older line's upward scroll.
+                // The alias is used only to reject stale chat, never to name a player.
+                func newest(_ message:String)->Bool {
+                    (confirmation-1...confirmation).allSatisfy { n in
+                        let chat=lines(n).filter{$0.text.hasPrefix("Dealer: ") && (0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)}
+                        guard let m=piSettlementOne(chat.filter{$0.text==message}) else{return false}
+                        return chat.allSatisfy{$0.text==message || $0.y>m.y+0.010}
+                    }
+                }
+                if dealer.count>1 {
+                    func staleKey(_ message:String)->String {
+                        // Normalize only the player token, leaving pot type and amount intact.
+                        guard let r=message.range(of:" takes the ") else{return message}
+                        return message[..<r.lowerBound].replacingOccurrences(of:"O",with:"0") + message[r.lowerBound...]
+                    }
+                    let fresh=dealer.filter { candidate in
+                        guard newest(candidate.0), !lines(pre).contains(where:{staleKey($0.text)==staleKey(candidate.0)}) else{return false}
+                        return dealer.filter{$0.0 != candidate.0}.allSatisfy { olderMessage in
+                            guard let before=piSettlementOne(lines(pre).filter{$0.text.hasPrefix("Dealer: ") && staleKey($0.text)==staleKey(olderMessage.0) && $0.text != olderMessage.0 && (0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)}) else{return false}
+                            return (confirmation-1...confirmation).allSatisfy { n in
+                                guard let after=piSettlementOne(lines(n).filter{$0.text==olderMessage.0}) else{return false}
+                                let shift=after.y-before.y
+                                guard abs(after.x-before.x)<0.025, (0.012...0.065).contains(shift) else{return false}
+                                // An independent unchanged chat line must move by the same distance.
+                                return lines(pre).contains { prior in
+                                    prior.text.hasPrefix("Dealer: ") && prior.text != before.text &&
+                                    (0.07...0.22).contains(prior.x) && (0.01...0.16).contains(prior.y) &&
+                                    lines(n).contains{ $0.text==prior.text && abs($0.x-prior.x)<0.025 && abs(($0.y-prior.y)-shift)<0.006 }
+                                }
+                            }
+                        }
+                    }
+                    guard let selected=piSettlementOne(fresh) else{continue}
+                    dealer=[selected]
+                }
+
                 // At least one corroborating Total on each side, or a fresh
                 // dealer message and a stable payout-chip read. Do not fix
                 // missing decimal points in OCR by guessing.
@@ -21474,7 +21510,27 @@ private extension PISettlementAudit {
                 guard (totalBefore && totalAfter) || (!dealer.isEmpty && stableChip) else {continue}
                 // A visible conflicting numeric Total at the last collected-pot
                 // frame means this is not yet a fully corroborated pot amount.
-                if let t=total(pre),t != pot0 {continue}
+                if let t=total(pre),t != pot0 {
+                    // A dropped decimal point may be withheld as malformed OCR,
+                    // not repaired into an authoritative Total. Require a stable
+                    // collected pot, independent payout chip, fresh newest chat,
+                    // and the exact digit-only mismatch on both sides.
+                    let digits=piSettlementString(pot0).split(separator:".",omittingEmptySubsequences:false)
+                    guard digits.count==2, digits[1].count==2,
+                          t==pot0*100, stableChip, dealer.count==1,
+                          newest(dealer[0].0), pot(pre-1)==pot0 else{continue}
+                    let malformed="Total:"+digits.joined()+"BB"
+                    func malformedTotal(_ n:Int)->Bool {
+                        let a=lines(n).filter{(0.47...0.55).contains($0.x) && (0.58...0.63).contains($0.y) && $0.text.hasPrefix("Total")}
+                        guard let l=piSettlementOne(a) else{return false}
+                        let raw=l.text.replacingOccurrences(of:" ",with:"").replacingOccurrences(of:#"BB[MK]?ER$"#,with:"BB",options:.regularExpression)
+                        return raw==malformed
+                    }
+                    guard malformedTotal(pre-1), malformedTotal(pre),
+                          (pre...confirmation).allSatisfy({malformedTotal($0) || total($0)==pot0}),
+                          malformedTotal(confirmation) else{continue}
+                }
+
                 // Avoid certifying a smaller collected pot while an uncollected
                 // wager is still visible in a valid Total reading.
                 let frames=Array(min(older,pre-1)...confirmation)
