@@ -10563,7 +10563,7 @@ struct DSU {
 }
 
 func whiteCardComponents(
-    mask: [UInt8], width w: Int, height h: Int
+    mask: [UInt8], width w: Int, height h: Int, minimumFill: Double = 0.57
 ) -> [Box] {
     guard w > 0, h > 0, mask.count == w*h else {
         return []
@@ -10632,7 +10632,7 @@ func whiteCardComponents(
            Double(hh) <= 0.30*Double(h) &&
            aspect >= 1.00 &&
            aspect <= 1.75 &&
-           fill >= 0.57 {
+           fill >= minimumFill {
             result.append(Box(
                 x:xmin[i],y:ymin[i],
                 w:ww,h:hh,pixels:total[i]
@@ -10682,6 +10682,44 @@ func alignedCardRun(
     }
 
     return best
+}
+
+// Preserve the existing detector and supplement only a complete central board
+// row on the validated 3456x2234 external-display bridge. One card may have
+// reduced white fill because of its printed rank/suit. No rank inference.
+private func piBoardRuns(mask: [UInt8], width w: Int, height h: Int)
+    -> (legacy: [Box], selected: [Box]) {
+    let boxes = whiteCardComponents(mask:mask,width:w,height:h,minimumFill:0.53)
+    func strong(_ b:Box) -> Bool {
+        Double(b.pixels)/Double(b.w*b.h) >= 0.57
+    }
+    let legacy = alignedCardRun(boxes.filter(strong),width:w,height:h)
+    guard legacy.isEmpty, w == 1152, h == 745 else { return (legacy,legacy) }
+
+    var slots = [Box?]()
+    for k in 0..<5 {
+        let x = 392 + 74*k
+        let matches = boxes.filter {
+            abs($0.x-x) <= 6 && abs($0.y-306) <= 5 &&
+            (65...76).contains($0.w) && (109...121).contains($0.h)
+        }
+        guard matches.count <= 1 else { return (legacy,legacy) }
+        slots.append(matches.first)
+    }
+
+    var run = [Box]()
+    for b in slots {
+        guard let card = b else { break }
+        run.append(card)
+    }
+    guard (3...5).contains(run.count),
+          slots.dropFirst(run.count).allSatisfy({ $0 == nil }),
+          run.filter(strong).count == run.count-1,
+          zip(run,run.dropFirst()).allSatisfy({ a,b in
+              (68...80).contains(b.x-a.x) && abs(a.y-b.y) <= 4 &&
+              abs(a.w-b.w) <= 5 && abs(a.h-b.h) <= 7
+          }) else { return (legacy,legacy) }
+    return (legacy,run)
 }
 
 func visualBoard(_ jpeg: URL) throws -> [Box] {
@@ -10761,12 +10799,7 @@ func visualBoard(_ jpeg: URL) throws -> [Box] {
         }
     }
 
-    return alignedCardRun(
-        whiteCardComponents(
-            mask:mask,width:w,height:h
-        ),
-        width:w,height:h
-    )
+    return piBoardRuns(mask:mask,width:w,height:h).selected
 }
 func visualBoard(image: CGImage) -> [Box] {
     let w = min(image.width,1152)
@@ -10823,12 +10856,7 @@ func visualBoard(image: CGImage) -> [Box] {
         }
     }
 
-    return alignedCardRun(
-        whiteCardComponents(
-            mask:mask,width:w,height:h
-        ),
-        width:w,height:h
-    )
+    return piBoardRuns(mask:mask,width:w,height:h).selected
 }
 
 
