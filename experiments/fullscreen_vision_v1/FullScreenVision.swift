@@ -6361,11 +6361,11 @@ actor Recorder {
     }
     // A separate read-only projection of the existing durable journal.
     // Legacy main-pot sidecar overlaps these observations; never sum them.
-    func publishSettlementLedger() throws {
-        guard localSemanticOnly && cursor > 0 else { return }
+    func publishSettlementLedger() throws -> [[String:Any]] {
+        guard localSemanticOnly && cursor > 0 else { return [] }
         guard cursor <= localOCR.count, cursor <= frames.count,
               durableCommits.last?.reading.through_frame == cursor,
-              durableCommits.flatMap({ $0.accepted }) == events else { return }
+              durableCommits.flatMap({ $0.accepted }) == events else { return [] }
         let fingerprints = durableCommits.flatMap { $0.sourceFingerprints }
         let rows = piSettlementProjection(ocr: Array(localOCR.prefix(cursor)),
             events: events, wagers: recorderWagerEvidence,
@@ -6385,8 +6385,9 @@ actor Recorder {
         if (try? Data(contentsOf: url)) != data {
             try data.write(to: url, options: .atomic)
         }
+        return rows
     }
-    func publishHandArchives() throws {
+    func publishHandArchives(settlements: [[String:Any]]) throws {
         guard localSemanticOnly && cursor > 0 else { return }
         try require(cursor <= localOCR.count &&
             durableCommits.last?.reading.through_frame == cursor &&
@@ -6500,6 +6501,7 @@ actor Recorder {
             let viewFolder = directory.appendingPathComponent("history_readable",isDirectory:true)
             try FileManager.default.createDirectory(at:viewFolder,withIntermediateDirectories:true)
             let viewFile = viewFolder.appendingPathComponent("hand_\(hand).txt")
+            readable += piReadableSettlementLines(hand:hand,through:cursor,rows:settlements)
             let viewData = Data((readable.joined(separator:"\n")+"\n").utf8)
             if (try? Data(contentsOf:viewFile)) != viewData {
                 try viewData.write(to:viewFile,options:.atomic)
@@ -7023,11 +7025,11 @@ actor Recorder {
         try Data(committedCurrentHand.utf8).write(
             to: directory.appendingPathComponent("current_hand.txt"),
             options: .atomic)
-        try publishHandArchives()
+        let settlements = try publishSettlementLedger()
+        try publishHandArchives(settlements:settlements)
         try publishLateFoldIdentitySidecar()
         try publishIdentifiedHistories()
         try publishDealerMainPotSidecar()
-        try publishSettlementLedger()
         try publishFoldReceipts(hand:observedCurrentHand)
         try encoded(committedFoldFacts(events)).write(to: directory.appendingPathComponent("committed_fold_facts.json"), options: .atomic)
         try Data(text.utf8).write(to: directory.appendingPathComponent("hand.txt"), options: .atomic)
@@ -21541,4 +21543,38 @@ private extension PISettlementAudit {
         }
         return out
     }
+}
+
+// Read-only formatting of rows already certified by this Recorder publication.
+// Never infer new amounts, duplicate the legacy sidecar, or create actions.
+private func piReadableSettlementLines(hand: String, through: Int,
+    rows: [[String:Any]]) -> [String] {
+    let selected = rows.filter { ($0["hand"] as? String) == hand &&
+        ($0["confirmed_frame"] as? Int ?? Int.max) <= through }
+    let lines = selected.compactMap { row -> String? in
+        guard let first = row["first_frame"] as? Int,
+              let confirmed = row["confirmed_frame"] as? Int,
+              first > 0, first <= confirmed,
+              let player = row["player"] as? String,
+              let kind = row["kind"] as? String,
+              let amount = row["displayed_amount_bb"] as? String,
+              let credit = row["stack_change_bb"] as? String else { return nil }
+        let prefix = "f\(first) (confirmed f\(confirmed)) [settlement] \(player): "
+        if kind == "UNCALLED_RETURN" {
+            return prefix + "Uncalled wager returned; stack credit +\(credit) BB; displayed wager removed \(amount) BB; not winnings."
+        }
+        let label: String
+        switch kind {
+        case "UNCONTESTED_POT_AWARD": label = "Uncontested pot award"
+        case "MAIN_POT_AWARD": label = "Main pot award"
+        case "POT_AWARD_DISPLAY_CORROBORATED": label = "Pot award"
+        default: return nil
+        }
+        let chips = (row["dealer_amount_chips"] as? Int).map { "dealer reported \($0) chips" }
+            ?? "dealer chip amount unverified"
+        return prefix + "\(label); displayed \(amount) BB; stack credit +\(credit) BB; \(chips)."
+    }
+    guard !lines.isEmpty else { return [] }
+    return ["", "SETTLEMENT — corroborated ledger observations",
+        "WINNER overlays above are not payout proof. Refunds are not winnings; full settlement accounting remains unverified."] + lines
 }
