@@ -5585,6 +5585,9 @@ actor Recorder {
     var seatEvidenceScannedThrough = 0
     var publishedSeatEvidenceThrough = -1
     var publishedPhysicalMembership = [PhysicalSeatMembership]()
+#if os(macOS)
+    private var earlyPositionProjection = PIEarlyPositionProjection()
+#endif
     var independentSeatEvidence: PhysicalSeatEvidenceResult? = nil
     func refreshIndependentSeatEvidence() {
         let n = min(localOCR.count,localBoard.count,localCardBacks.count)
@@ -6469,11 +6472,17 @@ actor Recorder {
                 "Missing actions, exact contributions and payouts remain UNKNOWN.", ""
             ]
             lines += physicalSeatMembershipLines(publishedPhysicalMembership,hand:hand) + [""]
-            let archivalPositions=archivedBlindDerivedPositionLines(
+            var archivalPositions=archivedBlindDerivedPositionLines(
                 hand:hand,through:cursor,blinds:frozenActionBlindPositions,
                 rosters:frozenActionRosters,ocr:localOCR,
                 memberships:publishedPhysicalMembership
             )
+#if os(macOS)
+            if archivalPositions.isEmpty {
+                archivalPositions=earlyPositionProjection.lines(hand:hand,through:cursor,
+                    ocr:localOCR,memberships:publishedPhysicalMembership)
+            }
+#endif
             if !archivalPositions.isEmpty {
                 lines += archivalPositions + [""]
             }
@@ -6559,6 +6568,14 @@ actor Recorder {
                 to:directory.appendingPathComponent("observed_physical_dealt_seats.json"),options:.atomic)
             publishedSeatEvidenceThrough = cursor
         }
+#if os(macOS)
+        if localSemanticOnly {
+            earlyPositionProjection.advance(through:cursor,frames:frames,ocr:localOCR,
+                board:localBoard,cards:localCardBacks,root:directory)
+            try encoded(earlyPositionProjection.ordered).write(to:directory.appendingPathComponent(
+                "observed_early_physical_position_rings.json"),options:.atomic)
+        }
+#endif
         // Recorder-owned, checkpoint-bounded positional inference.
         // The actual dealer-button icon is not yet image-confirmed.
         let seatOrders = handPhysicalBlinds.values.compactMap {
@@ -6686,12 +6703,18 @@ actor Recorder {
                 "HAND \(hand) — COMMITTED HAND EVENTS (INCOMPLETE)"
             ]
             lines += physicalSeatMembershipLines(publishedPhysicalMembership,hand:hand)
-            let verifiedPositions=verifiedHandPositionLines(
+            var verifiedPositions=verifiedHandPositionLines(
                 hand:hand,through:cursor,blinds:handPhysicalBlinds,
                 visuals:verifiedVisualButtons,ocr:localOCR,
                 board:localBoard,cards:localCardBacks,
                 memberships:publishedPhysicalMembership
             )
+#if os(macOS)
+            if verifiedPositions.isEmpty {
+                verifiedPositions=earlyPositionProjection.lines(hand:hand,through:cursor,
+                    ocr:localOCR,memberships:publishedPhysicalMembership)
+            }
+#endif
             if !verifiedPositions.isEmpty {
                 lines.append(contentsOf:verifiedPositions)
             } else if let position = blindPositions[hand] {
@@ -21835,3 +21858,383 @@ private func piChipRestore(_ raw:LocalOCRFrame,_ frame:Frame,_ root:URL) throws 
     try require(stored==trace,"Chip projection receipt does not match raw OCR")
     return item
 }
+
+#if os(macOS)
+private struct EarlySeat: Codable, Equatable {
+    let x: Double, y: Double
+    let plate: String
+    let stack: String
+    let cardX: Double, cardY: Double
+}
+
+private struct EarlyRing: Codable, Equatable {
+    let hand: String
+    let firstFrame: Int, confirmedFrame: Int
+    let fingerprints: [String]
+    let seats: [EarlySeat]
+}
+
+private func earlyRingFrame(
+    _ row: LocalOCRFrame,
+    _ b: LocalBoardObservation,
+    _ c: FrameCardPairs
+) -> [EarlySeat]? {
+
+    guard row.capture.error == nil,
+          let hand = currentLocalHand(row.capture),
+          b.hand == hand,
+          c.hand == hand,
+          b.frame == row.frame,
+          c.frame == row.frame,
+          b.sourceFingerprint == row.sourceFingerprint,
+          c.sourceFingerprint == row.sourceFingerprint,
+          b.visibleBoardCount == 0 else {
+        return nil
+    }
+
+    let anchors = physicalSeatAnchors(row.capture)
+    let cards = c.pairs + (c.faceUpPairs ?? [])
+
+    guard anchors.count == 8,
+          cards.count == 8 else {
+        return nil
+    }
+
+    let lines = row.capture.lines
+
+    var used = Set<Int>()
+    var seats = [EarlySeat]()
+
+    for (label,stack) in anchors {
+
+        let p = physicalSeatLabel(label.text)
+
+        guard ["ANTE","POSTSB","POSTBB"].contains(p)
+        else {return nil}
+
+        let matches = cards.indices.filter {
+            physicalCardPairAt(cards[$0],name:label)
+        }
+
+        guard matches.count == 1,
+              used.insert(matches[0]).inserted
+        else {return nil}
+
+        let card = cards[matches[0]]
+
+        seats.append(EarlySeat(
+            x:label.x,
+            y:label.y,
+            plate:p,
+            stack:String(describing:stack),
+            cardX:card.x,
+            cardY:card.y
+        ))
+    }
+
+    guard seats.filter({
+        $0.plate=="POSTSB"
+    }).count==1,
+
+    seats.filter({
+        $0.plate=="POSTBB"
+    }).count==1 else {
+        return nil
+    }
+
+    let cx=(seats.map{$0.x}.min()! +
+            seats.map{$0.x}.max()!)/2
+
+    let cy=(seats.map{$0.y}.min()! +
+            seats.map{$0.y}.max()!)/2
+
+    func owner(_ amount: Decimal) -> Int? {
+
+        var hits=[Int]()
+
+        for l in lines where
+            l.confidence>=0.8 &&
+            physicalSeatNumber(l.text)==amount {
+
+            let ranked=seats.indices.compactMap {
+                i -> (Int,Double)? in
+
+                let s=seats[i]
+                let dx=l.x-s.x
+                let dy=l.y-s.y
+                let d=hypot(dx,dy)
+
+                guard d>=0.07,
+                      d<=0.235,
+                      dx*(cx-s.x)+dy*(cy-s.y)>0.01
+                else{return nil}
+
+                return (i,d)
+
+            }.sorted{$0.1<$1.1}
+
+            guard let q=ranked.first,
+                  ranked.count==1 ||
+                  ranked[1].1-q.1>0.025
+            else{continue}
+
+            hits.append(q.0)
+        }
+
+        return hits.count==1 ? hits[0]:nil
+    }
+
+    guard let sb=owner(Decimal(string:"0.5")!),
+          let bb=owner(1),
+          seats[sb].plate=="POSTSB",
+          seats[bb].plate=="POSTBB"
+    else{return nil}
+
+    let pots=lines.filter {
+        $0.confidence>=0.8 &&
+        abs($0.x-0.50)<0.025 &&
+        abs($0.y-0.42)<0.025 &&
+        $0.text.hasPrefix("Pot ")
+    }
+
+    let totals=lines.filter {
+        $0.confidence>=0.8 &&
+        abs($0.x-0.507)<0.035 &&
+        abs($0.y-0.606)<0.025 &&
+        $0.text.hasPrefix("Total")
+    }
+
+    guard pots.count==1,
+          totals.count==1,
+          let pot=physicalSeatNumber(
+            String(pots[0].text.dropFirst(4))
+          ),
+          let colon=totals[0].text.firstIndex(of:":"),
+          let total=physicalSeatNumber(
+            String(
+                totals[0].text[
+                    totals[0].text.index(after:colon)...
+                ]
+            )
+          ),
+          pot>0,
+          total-pot==Decimal(string:"1.5")!
+    else{return nil}
+
+    seats.sort {
+        atan2($0.y-cy,$0.x-cx) > 
+        atan2($1.y-cy,$1.x-cx)
+    }
+
+    let i=seats.firstIndex {
+        $0.plate=="POSTSB"
+    }!
+
+    let ordered = 
+        Array(seats[i...])+Array(seats[..<i])
+
+    guard ordered[1].plate=="POSTBB"
+    else{return nil}
+
+    return ordered
+}
+
+private func earlyRing(
+    _ prior:LocalOCRFrame,
+    _ now:LocalOCRFrame,
+    _ b0:LocalBoardObservation,
+    _ b1:LocalBoardObservation,
+    _ c0:FrameCardPairs,
+    _ c1:FrameCardPairs
+) -> EarlyRing? {
+
+    guard prior.frame+1==now.frame,
+          prior.sourceFingerprint != now.sourceFingerprint,
+          let hand=currentLocalHand(prior.capture),
+          currentLocalHand(now.capture)==hand,
+          let a=earlyRingFrame(prior,b0,c0),
+          let b=earlyRingFrame(now,b1,c1),
+
+          zip(a,b).allSatisfy({p,q in
+
+              p.plate==q.plate &&
+              p.stack==q.stack &&
+              abs(p.x-q.x)<0.012 &&
+              abs(p.y-q.y)<0.012 &&
+              abs(p.cardX-q.cardX)<0.018 &&
+              abs(p.cardY-q.cardY)<0.018
+
+          }) else{return nil}
+
+    return EarlyRing(
+        hand:hand,
+        firstFrame:prior.frame,
+        confirmedFrame:now.frame,
+        fingerprints:[
+            prior.sourceFingerprint,
+            now.sourceFingerprint
+        ],
+        seats:b
+    )
+}
+private func proofRaster(
+    _ root:URL,_ n:Int,_ fp:String
+) throws -> Raster {
+
+    let k=String(format:"%06d",n)
+
+    let derived=root.appendingPathComponent(
+        "frames/\(k).jpg"
+    )
+
+    let original=root.appendingPathComponent(
+        "physical_originals/\(k).jpg"
+    )
+
+    func hash(_ u:URL)throws->String {
+        "sha256:"+SHA256.hash(
+            data:try Data(contentsOf:u)
+        ).map{
+            String(format:"%02x",$0)
+        }.joined()
+    }
+
+    let a=try hash(derived)
+    let p=try hash(original)
+
+    let md=try Data(contentsOf:
+        root.appendingPathComponent(
+            "conversion_manifest/\(k).json"
+        )
+    )
+
+    guard let m=try JSONSerialization.jsonObject(
+        with:md
+    ) as? [String:Any],
+
+    m["frame"] as? Int==n,
+    a==fp,
+    m["derived_jpeg_sha256"] as? String==a,
+    m["physical_jpeg_sha256"] as? String==p
+
+    else{throw Problem("IMAGE_PROOF \(n)")}
+
+    return try decodeOriginalJPEG(derived)
+}
+
+
+#endif
+#if os(macOS)
+private struct PIEarlyPositionProof: Codable, Equatable {
+    let ring: EarlyRing
+    let dealerDiscs: [DealerDisc]
+}
+
+private struct PIEarlyPositionProjection {
+    private var examined = 0
+    private var firstCards = [String:Int]()
+    private var proofs = [String:PIEarlyPositionProof]()
+    private var seen = Set<String>()
+    private var fresh = Set<String>()
+    private var invalid = Set<String>()
+    private var previousHand: String?
+
+    var ordered: [PIEarlyPositionProof] {
+        proofs.values.filter { !invalid.contains($0.ring.hand) }
+            .sorted { $0.ring.confirmedFrame < $1.ring.confirmedFrame }
+    }
+
+    mutating func advance(through cursor:Int, frames:[Frame],
+        ocr:[LocalOCRFrame], board:[LocalBoardObservation],
+        cards:[FrameCardPairs], root:URL) {
+        guard cursor > examined, cursor <= min(frames.count,ocr.count,board.count,cards.count)
+        else { return }
+        func owned(_ i:Int,_ hand:String) -> Bool {
+            let a=ocr[i], b=board[i], c=cards[i], f=frames[i]
+            return f.id==i+1 && f.file==String(format:"frames/%06d.jpg",i+1) &&
+                f.width==3456 && f.height==2234 && a.frame==i+1 &&
+                a.capture.error==nil && b.frame==a.frame && c.frame==a.frame &&
+                currentLocalHand(a.capture)==hand && b.hand==hand && c.hand==hand &&
+                a.sourceFingerprint==b.sourceFingerprint && a.sourceFingerprint==c.sourceFingerprint
+        }
+        func pairs(_ i:Int) -> Int { cards[i].pairs.count+(cards[i].faceUpPairs?.count ?? 0) }
+        for i in examined..<cursor {
+            guard let hand=board[i].hand, owned(i,hand) else { continue }
+            if hand != previousHand {
+                if !seen.insert(hand).inserted { invalid.insert(hand) }
+                else if i>0, let old=previousHand, owned(i-1,old), old != hand {
+                    fresh.insert(hand)
+                }
+                previousHand=hand
+            }
+            if pairs(i)>0 && firstCards[hand]==nil { firstCards[hand]=i+1 }
+            guard i>=2, fresh.contains(hand), !invalid.contains(hand),
+                  proofs[hand]==nil, firstCards[hand]==i,
+                  owned(i-2,hand), owned(i-1,hand), board[i-2].visibleBoardCount==0,
+                  pairs(i-2)==0,
+                  let ring=earlyRing(ocr[i-1],ocr[i],board[i-1],board[i],cards[i-1],cards[i])
+            else { continue }
+            var discs=[DealerDisc]()
+            for n in [ring.firstFrame,ring.confirmedFrame] {
+                guard let raster=try? proofRaster(root,n,ocr[n-1].sourceFingerprint) else { break }
+                let hits=dealerDiscs(raster)
+                guard hits.count==1 else { break }
+                let h=hits[0]
+                let near=ring.seats.enumerated().map {
+                    ($0.offset,hypot(h.x-$0.element.x,1-h.yTop-$0.element.y))
+                }.sorted {$0.1<$1.1}
+                guard near.count==8, near[0].0==7, near[0].1<0.17,
+                      near[1].1-near[0].1>0.028 else { break }
+                discs.append(h)
+            }
+            guard discs.count==2, abs(discs[0].x-discs[1].x)<0.012,
+                  abs(discs[0].yTop-discs[1].yTop)<0.012 else { continue }
+            proofs[hand]=PIEarlyPositionProof(ring:ring,dealerDiscs:discs)
+        }
+        examined=cursor
+    }
+
+    func lines(hand:String, through cursor:Int, ocr:[LocalOCRFrame],
+        memberships:[PhysicalSeatMembership]) -> [String] {
+        guard !invalid.contains(hand), let p=proofs[hand],
+              p.ring.confirmedFrame<=cursor, cursor<=ocr.count else { return [] }
+        let r=p.ring
+        let members=memberships.filter {
+            $0.hand==hand && $0.dealtIn && $0.firstCardFrame==r.firstFrame &&
+            $0.membershipBasis=="SAME_HAND_NEW_DEAL_PHYSICAL_HOLE_CARDS"
+        }
+        guard members.count==8 else {return []}
+        let roles=["SB","BB","UTG","UTG+1","LJ","HJ","CO","BTN"]
+        var lines=["POSITIONS — PHYSICAL RING; SB/BB and dealer icon verified; frozen frames \(r.firstFrame)->\(r.confirmedFrame); identity evidence separate; no action authority"]
+        var used=Set<String>()
+        var names=Set<String>()
+        for (i,s) in r.seats.enumerated() {
+            let matches=members.filter {abs($0.x-s.x)<0.030 && abs($0.y-s.y)<0.025}
+            guard matches.count==1, used.insert(matches[0].physicalSeatID).inserted else {return []}
+            let m=matches[0]
+            var identity="UNKNOWN_"+m.physicalSeatID
+            let fs=m.nameSourceFrames
+            if let name=m.player, plausibleACRPlayerName(name), fs.count==2,
+               fs[0]>=r.firstFrame, fs[1]==fs[0]+1, fs[1]<=cursor,
+               fs.allSatisfy({ n in
+                   currentLocalHand(ocr[n-1].capture)==hand &&
+                   physicalSeatAnchors(ocr[n-1].capture).filter {
+                       $0.0.text==name && abs($0.0.x-s.x)<0.030 && abs($0.0.y-s.y)<0.025
+                   }.count==1
+               }) {
+                guard names.insert(name.lowercased()).inserted else {return []}
+                let note="same-hand nameplate frames \(fs[0]),\(fs[1]); identity at freeze unverified"
+                if let folded=m.foldActionFrame, fs[0]>folded {
+                    identity += "; later same-seat nameplate \(name) (\(note); after fold f\(folded))"
+                } else if fs[1]<=r.confirmedFrame {
+                    identity=name+"; nameplate frames \(fs[0]),\(fs[1])"
+                } else {
+                    identity=name+"; "+note
+                }
+            }
+            lines.append("  [PHYSICAL POSITION] \(roles[i]): \(identity); physical_seat_id=\(m.physicalSeatID)")
+        }
+        return lines
+    }
+}
+#endif
