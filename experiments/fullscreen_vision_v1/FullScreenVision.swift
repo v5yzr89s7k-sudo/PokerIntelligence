@@ -21364,7 +21364,8 @@ private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
         $0.fromFrame == $0.toFrame-1 && $0.fromFrame >= 1
     })
     let prior = audit.rows()
-    let rows = (prior + audit.displayAwards(excluding: prior)).sorted { $0.first_frame < $1.first_frame }
+    let singles = prior + audit.displayAwards(excluding: prior)
+    let rows = (singles + audit.splitAwards(excluding: singles)).sorted { $0.first_frame < $1.first_frame }
     var checked = [Int:[String:Any]]()
     var output = [[String:Any]]()
     func proof(_ f:Int) -> [String:Any]? {
@@ -21567,6 +21568,7 @@ private func piReadableSettlementLines(hand: String, through: Int,
         switch kind {
         case "UNCONTESTED_POT_AWARD": label = "Uncontested pot award"
         case "MAIN_POT_AWARD": label = "Main pot award"
+        case "SPLIT_POT_AWARD": label = "Split pot award"
         case "POT_AWARD_DISPLAY_CORROBORATED": label = "Pot award"
         default: return nil
         }
@@ -21577,4 +21579,75 @@ private func piReadableSettlementLines(hand: String, through: Int,
     guard !lines.isEmpty else { return [] }
     return ["", "SETTLEMENT — corroborated ledger observations",
         "WINNER overlays above are not payout proof. Refunds are not winnings; full settlement accounting remains unverified."] + lines
+}
+
+// Deliberately limited to one equal two-way split of a single collected pot.
+// No side-pot, odd-chip, winner identity or BB-to-chip conversion inference.
+private extension PISettlementAudit {
+    func splitAwards(excluding existing:[PISettlementRow]) -> [PISettlementRow] {
+        let suffix = " WINNER overlay observed (payout unverified)."
+        var out = [PISettlementRow]()
+        let results = Dictionary(grouping:e.filter{$0.kind == "result"},by:{$0.hand})
+        for (h,group) in results.sorted(by:{$0.key<$1.key}) {
+            guard group.count == 2, group.allSatisfy({$0.text.hasSuffix(suffix)}),
+                  let win=group.first?.frame, group.allSatisfy({$0.frame==win}),
+                  win>=6,win+1<=o.count,
+                  !existing.contains(where:{$0.hand==h}) else{continue}
+            let pre=win-3, close=win+1
+            let players=group.map{String($0.text.dropLast(suffix.count))}.sorted()
+            guard Set(players).count==2, players.allSatisfy({!$0.isEmpty}),
+                  same((pre-2)...close,h),let full=pot(pre),full>0,
+                  pot(pre-1)==full,pot(pre-2)==full,
+                  (pre-2...close).allSatisfy({total($0)==full}),
+                  (pre+1...close).allSatisfy({pot($0)==nil}),
+                  !e.contains(where:{$0.hand==h && $0.kind=="action" && $0.frame>pre && $0.frame<=close}),
+                  group.allSatisfy({$0.evidence.contains(o[win-2].sourceFingerprint) && $0.evidence.contains(o[win-1].sourceFingerprint)}),
+                  o[pre-1].sourceFingerprint != o[win-1].sourceFingerprint,
+                  o[win-1].sourceFingerprint != o[close-1].sourceFingerprint else{continue}
+            let half=full/2
+            guard half>0,piSettlementBB(piSettlementString(half)+" BB")==half else{continue}
+            var anchors=[LocalOCRLine](), rows=[PISettlementRow](), chips=[LocalOCRLine](), starts=[Int]()
+            let labels=lines(win).filter{$0.text=="WINNER"}
+            guard labels.count==2 else{continue}
+            for p in players {
+                guard let a=name(win,p),sameName(close,p,a),
+                      let older=(max(1,pre-12)...pre).reversed().first(where:{sameName($0,p,a) && $0>1 && sameName($0-1,p,a)}),
+                      same((older-1)...close,h),
+                      let b=stack(pre,a),stack(pre-1,a)==b,
+                      let c=stack(win,a),c>b,stack(close,a)==c,
+                      c-b==half,
+                      let first=(pre+1...win).first(where:{stack($0,a)==c}),
+                      (pre..<first).allSatisfy({stack($0,a)==b}),
+                      (first...close).allSatisfy({stack($0,a)==c}),
+                      labels.filter({abs($0.x-a.x)<0.035 && (0.032...0.098).contains($0.y-a.y)}).count==1,
+                      let ch=chip(win,a,half),let ch2=chip(close,a,half),piSettlementNear(ch,ch2),
+                      clear(pre,ch) else{break}
+                let prefix="Dealer: \(p) takes the main pot "
+                let fresh=Set(lines(win).filter{$0.text.hasPrefix(prefix) && (0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)}.map{$0.text})
+                    .filter { m in !(1...pre).contains(where:{f in lines(f).contains{$0.text==m}}) }
+                guard let message=piSettlementOne(Array(fresh)),
+                      (pre+1...close).allSatisfy({f in lines(f).filter{$0.text==message && (0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)}.count==1}) else{break}
+                let tail=String(message.dropFirst(prefix.count))
+                guard let range=tail.range(of:#"^[0-9]+(?:,[0-9]{3})*(?=\.| with(?: |$)|$)"#,options:.regularExpression),
+                      let amount=Int(tail[range].replacingOccurrences(of:",",with:"")),amount>0 else{break}
+                anchors.append(a);chips.append(ch);starts.append(older-1)
+                rows.append(PISettlementRow(hand:h,player:p,kind:"SPLIT_POT_AWARD",first_frame:first,confirmed_frame:close,stack_before_bb:piSettlementString(b),stack_after_bb:piSettlementString(c),stack_change_bb:piSettlementString(c-b),displayed_amount_bb:piSettlementString(half),dealer_amount_chips:amount,dealer_message:message,related_bet_frame:nil,related_fold_confirmation:nil,evidence_frames:[]))
+            }
+            guard rows.count==2,anchors.count==2,chips.count==2,
+                  !piSettlementNear(anchors[0],anchors[1],0.05,0.05),
+                  !piSettlementNear(chips[0],chips[1],0.05,0.05),
+                  rows[0].dealer_amount_chips==rows[1].dealer_amount_chips,
+                  let start=starts.min(),same(start...close,h) else{continue}
+            let expectedMessages=Set(rows.compactMap{$0.dealer_message})
+            let priorMessages=Set((1...pre).flatMap{lines($0)}.filter{$0.text.hasPrefix("Dealer: ") && $0.text.contains(" takes the ")}.map{$0.text})
+            let currentMessages=Set((pre+1...close).flatMap{lines($0)}.filter{$0.text.hasPrefix("Dealer: ") && $0.text.contains(" takes the ")}.map{$0.text})
+            guard currentMessages.subtracting(priorMessages)==expectedMessages else{continue}
+            // Both rows use one proof set: any missing image withholds both awards.
+            let proof=Array(min(start,pre-2)...close)
+            out += rows.map { r in
+                PISettlementRow(hand:r.hand,player:r.player,kind:r.kind,first_frame:r.first_frame,confirmed_frame:r.confirmed_frame,stack_before_bb:r.stack_before_bb,stack_after_bb:r.stack_after_bb,stack_change_bb:r.stack_change_bb,displayed_amount_bb:r.displayed_amount_bb,dealer_amount_chips:r.dealer_amount_chips,dealer_message:r.dealer_message,related_bet_frame:nil,related_fold_confirmation:nil,evidence_frames:proof)
+            }
+        }
+        return out.sorted { $0.first_frame == $1.first_frame ? $0.player < $1.player : $0.first_frame < $1.first_frame }
+    }
 }
