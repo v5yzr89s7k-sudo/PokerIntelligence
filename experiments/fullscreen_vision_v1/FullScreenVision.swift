@@ -1426,7 +1426,7 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
     // card continuity corroborates this narrowly defined transition.
     func physicalAnteCall(at overlay: LocalOCRLine,
                           action: String) -> (String, Decimal, String)? {
-        guard action == "CALL", physicalBoards.count == 3,
+        guard (action == "CALL" || action == "RAISE"), physicalBoards.count == 3,
               physicalCards.count == 3 else { return nil }
         let rows = [older,before,after]
         let tolerance = Decimal(string:"0.01",locale:Locale(identifier:"en_US_POSIX"))!
@@ -1476,11 +1476,42 @@ func localActionTransitions(_ older: LocalOCRFrame, _ before: LocalOCRFrame,
                   $0.confidence >= 0.8 &&
                   $0.text.trimmingCharacters(in:.whitespaces).lowercased() == name.lowercased()
               }).count == 1,
-              completedLabel(plates[2].text) == "CALL",
+              completedLabel(plates[2].text) == action,
               abs(amounts[0]-amounts[1]) <= tolerance,
               amounts[2] >= 0, amounts[2] < amounts[1]
         else { return nil }
-        let proof = "ANTE_NAME_CALL_PHYSICAL_CONTINUITY; " +
+        if action == "RAISE" {
+            // A transient name after an ante is not sufficient to certify a
+            // raise. Require a new seat-local wager and matching table delta.
+            let debit = amounts[1] - amounts[2]
+            guard let w = localDisplayedWager(before.capture, after.capture,
+                    overlay:overlay, action:action, beforeStack:amounts[1],
+                    afterStack:amounts[2]),
+                  w.priorDisplayedWagerBB == nil,
+                  Decimal(string:w.amountBB) == debit,
+                  let t0 = piReadTotal(older.capture),
+                  let t1 = piReadTotal(before.capture),
+                  let t2 = piReadTotal(after.capture),
+                  t0 == t1, t2-t1 == debit,
+                  !before.capture.lines.contains(where: {
+                      $0.confidence >= 0.8 &&
+                      abs($0.x-w.x)<0.03 && abs($0.y-w.y)<0.03 &&
+                      physicalSeatNumber($0.text) != nil
+                  }) else { return nil }
+            func collected(_ capture:LocalOCRCapture) -> Decimal? {
+                let p = capture.lines.filter {
+                    $0.confidence >= 0.8 && abs($0.x-0.50)<0.025 &&
+                    abs($0.y-0.42)<0.025 && $0.text.hasPrefix("Pot ")
+                }
+                guard p.count == 1 else { return nil }
+                return physicalSeatNumber(String(p[0].text.dropFirst(4)))
+            }
+            guard let p = collected(before.capture), p > 0,
+                  collected(older.capture) == p,
+                  collected(after.capture) == p else { return nil }
+        }
+        let proof = (action == "CALL" ? "ANTE_NAME_CALL_PHYSICAL_CONTINUITY; " :
+            "ANTE_NAME_RAISE_PHYSICAL_CONTINUITY; new_wager_and_total_delta_agree; ") +
             "identity=SINGLE_OBSERVED_NAMEPLATE; name_frame=\(before.frame); " +
             "physical_card_frames=\(rows.map { String($0.frame) }.joined(separator:",")); " +
             "physical_fingerprints=\(rows.map { "\($0.frame):\($0.sourceFingerprint)" }.joined(separator:",")); " +
@@ -5914,16 +5945,17 @@ actor Recorder {
         let names = try fm.contentsOfDirectory(atPath: localOCRDirectory.path)
             .filter { $0.hasSuffix(".json") }.sorted()
         for name in names {
-            let item = try JSONDecoder().decode(LocalOCRFrame.self,
+            let rawItem = try JSONDecoder().decode(LocalOCRFrame.self,
                 from: Data(contentsOf: localOCRDirectory.appendingPathComponent(name)))
-            try require(item.frame >= 1 && item.frame <= frames.count &&
-                name == String(format: "%06d.json", item.frame) &&
-                (localOCR.last?.frame ?? 0) < item.frame,
+            try require(rawItem.frame >= 1 && rawItem.frame <= frames.count &&
+                name == String(format: "%06d.json", rawItem.frame) &&
+                (localOCR.last?.frame ?? 0) < rawItem.frame,
                 "Local OCR audit is nonsequential, duplicated, or references a missing frame")
             let actual = try frameFingerprint(Data(contentsOf:
-                directory.appendingPathComponent(frames[item.frame-1].file)))
-            try require(actual == item.sourceFingerprint,
+                directory.appendingPathComponent(frames[rawItem.frame-1].file)))
+            try require(actual == rawItem.sourceFingerprint,
                 "Local OCR evidence does not match original screenshot; recovery refused")
+            let item = try piChipRestore(rawItem,frames[rawItem.frame-1],directory)
             if let preceding = localOCR.last {
                 localCandidates += localOverlayTransitions(preceding, item).map {
                 withRetainedWinnerSeat($0, history: localOCR + [item])
@@ -7347,10 +7379,11 @@ actor Recorder {
         frames.append(frame)
         try encoded(frames).write(to: directory.appendingPathComponent("frames.json"), options: .atomic)
         if let capture = local {
-            let item = LocalOCRFrame(frame: id, sourceFingerprint: frameFingerprint(bytes), capture: capture)
+            let rawItem = LocalOCRFrame(frame: id, sourceFingerprint: frameFingerprint(bytes), capture: capture)
             try FileManager.default.createDirectory(at: localOCRDirectory, withIntermediateDirectories: true)
-            try encoded(item).write(to: localOCRDirectory.appendingPathComponent(
+            try encoded(rawItem).write(to: localOCRDirectory.appendingPathComponent(
                 String(format: "%06d.json", id)), options: .atomic)
+            let item = localSemanticOnly ? try piChipPersist(rawItem,frame,directory) : rawItem
             if let preceding = localOCR.last { localCandidates += localOverlayTransitions(preceding, item).map {
                 withRetainedWinnerSeat($0, history: localOCR + [item])
             } }
@@ -21678,4 +21711,127 @@ private extension PISettlementAudit {
         }
         return out.sorted { $0.first_frame == $1.first_frame ? $0.player < $1.player : $0.first_frame < $1.first_frame }
     }
+}
+
+
+// Geometry-scoped chip-to-BB semantic projection. Raw OCR remains immutable.
+private struct PIChipChange: Codable, Equatable {
+    let frame: Int
+    let sourceFingerprint: String
+    let line_index: Int
+    let role: String
+    let raw: String
+    let chips: Int
+    let big_blind: Int
+    let projected: String
+}
+
+private func piChipAutomatic(_ row:LocalOCRFrame, width:Int, height:Int)
+    -> (LocalOCRFrame,[PIChipChange]) {
+    let c=row.capture, a=c.lines
+    let unchanged=(row,[PIChipChange]())
+    guard width==3456, height==2234, c.error==nil else {return unchanged}
+    func match(_ t:String,_ p:String) -> Bool {
+        t.range(of:p,options:.regularExpression) != nil
+    }
+    func captures(_ t:String,_ p:String) -> [String]? {
+        guard let re=try? NSRegularExpression(pattern:p),
+              let m=re.firstMatch(in:t,range:NSRange(t.startIndex...,in:t))
+        else{return nil}
+        return (1..<m.numberOfRanges).compactMap{
+            Range(m.range(at:$0),in:t).map{String(t[$0])}
+        }
+    }
+    func chips(_ t:String) -> Int? {
+        guard match(t,#"\A(?:[0-9]{1,9}|[0-9]{1,3}(?:,[0-9]{3}){1,2})\z"#)
+        else{return nil}
+        return Int(t.replacingOccurrences(of:",",with:""))
+    }
+    func at(_ l:LocalOCRLine,_ x:Double,_ y:Double,_ dx:Double,_ dy:Double)->Bool {
+        l.confidence>=0.8 && abs(l.x-x)<dx && abs(l.y-y)<dy
+    }
+    let hands=a.filter{$0.confidence>=0.8 && match($0.text,#"^Current:\s*[0-9]{8,12}$"#)}
+    guard hands.count==1 else{return unchanged}
+    let titlePattern = #"No Limit - ([\d,]+)\s*/\s*([\d,]+), Ante [\d,]+ Hold'em"#
+    let titles=a.filter{$0.confidence>=0.8 && $0.y>0.96 && $0.x<0.5 && match($0.text,titlePattern)}
+    guard titles.count==1, let tt=captures(titles[0].text,titlePattern),tt.count==2,
+          let sb=chips(tt[0]),let bb=chips(tt[1]),sb>0,2*sb==bb else{return unchanged}
+    let chatPattern = #"^Blinds are now ([\d,]+)/([\d,]+)$"#
+    let chat=a.filter{$0.confidence>=0.8 && $0.x<0.22 && $0.y<0.16 && match($0.text,chatPattern)}
+    guard chat.count==1,let ct=captures(chat[0].text,chatPattern),ct.count==2,
+          chips(ct[0])==sb,chips(ct[1])==bb else{return unchanged}
+    let pots=a.indices.filter{at(a[$0],0.501,0.418,0.025,0.025) && a[$0].text.hasPrefix("Pot ")}
+    let totals=a.indices.filter{at(a[$0],0.507,0.606,0.035,0.025) && match(a[$0].text,#"^Total\s*:"#)}
+    guard pots.count==1,totals.count==1,
+          let pt=captures(a[pots[0]].text,#"^Pot ([\d,]+)$"#),pt.count==1,
+          let tv=captures(a[totals[0]].text,#"^Total\s*:\s*([\d,]+)$"#),tv.count==1,
+          let p=chips(pt[0]),let t=chips(tv[0]),p>=bb,t>=p else{return unchanged}
+    let popup=a.contains{$0.confidence>=0.8 && $0.text=="Emoji Gallery"}
+    let seats:[(Double,Double)]=[(0.517,0.118),(0.302,0.198),(0.699,0.198),
+        (0.198,0.408),(0.802,0.408),(0.240,0.684),(0.760,0.684),(0.501,0.752)]
+    var fields=[(Int,Int,String,String)]()
+    for (x,y) in seats {
+        if popup && x>0.62 {continue}
+        let ids=a.indices.filter{
+            at(a[$0],x,y,0.018,0.012) &&
+            (chips(a[$0].text) != nil || match(a[$0].text,#"(?i)^\d+(?:\.\d+)?\s*BB$"#))
+        }
+        guard ids.count<=1 else{return unchanged}
+        guard let i=ids.first else{continue}
+        let l=a[i]
+        let labels=a.filter{
+            $0.confidence>=0.8 && abs($0.x-l.x)<0.028 &&
+            $0.y-l.y>0.025 && $0.y-l.y<0.058 && match($0.text,"[A-Za-z]")
+        }
+        guard labels.count==1 else{continue}
+        guard let v=chips(l.text) else{return unchanged}
+        fields.append((i,v,"seat_stack",""))
+    }
+    guard fields.count>=4 else{return unchanged}
+    fields.append((pots[0],p,"pot","Pot "))
+    fields.append((totals[0],t,"total","Total: "))
+    // Only wager regions certified by the current eight-seat bridge recording.
+    for (x,y) in [(0.384,0.303),(0.504,0.337),(0.308,0.488)] {
+        let ids=a.indices.filter{
+            guard at(a[$0],x,y,0.012,0.013),let n=chips(a[$0].text) else{return false}
+            return n>=sb && n<=t
+        }
+        guard ids.count<=1 else{return unchanged}
+        if let i=ids.first,let n=chips(a[i].text){fields.append((i,n,"wager",""))}
+    }
+    guard Set(fields.map{$0.0}).count==fields.count else{return unchanged}
+    var lines=a, trace=[PIChipChange]()
+    for (i,n,role,prefix) in fields {
+        let q=n*100/bb, f=q%100
+        let suffix=f==0 ? "" : (f%10==0 ? ".\(f/10)" : String(format:".%02d",f))
+        let value=prefix+"\(q/100)"+suffix+" BB"
+        let l=a[i]
+        trace.append(PIChipChange(frame:row.frame,sourceFingerprint:row.sourceFingerprint,
+            line_index:i,role:role,raw:l.text,chips:n,big_blind:bb,projected:value))
+        lines[i]=LocalOCRLine(text:value,confidence:l.confidence,x:l.x,y:l.y)
+    }
+    return (LocalOCRFrame(frame:row.frame,sourceFingerprint:row.sourceFingerprint,
+        capture:LocalOCRCapture(elapsed_ms:c.elapsed_ms,lines:lines,error:c.error)),trace)
+}
+
+private func piChipProjectionURL(_ root:URL)->URL {
+    root.appendingPathComponent("local_chip_projection_v1",isDirectory:true)
+}
+private func piChipPersist(_ raw:LocalOCRFrame,_ frame:Frame,_ root:URL) throws -> LocalOCRFrame {
+    let (item,trace)=piChipAutomatic(raw,width:frame.width,height:frame.height)
+    let dir=piChipProjectionURL(root)
+    try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+    try encoded(trace).write(to:dir.appendingPathComponent(String(format:"%06d.json",raw.frame)),options:.atomic)
+    return item
+}
+private func piChipRestore(_ raw:LocalOCRFrame,_ frame:Frame,_ root:URL) throws -> LocalOCRFrame {
+    let dir=piChipProjectionURL(root)
+    // Legacy sessions keep their original interpretation. New-format sessions
+    // must have a deterministic receipt for every raw OCR frame.
+    guard FileManager.default.fileExists(atPath:dir.path) else{return raw}
+    let stored=try JSONDecoder().decode([PIChipChange].self,
+        from:Data(contentsOf:dir.appendingPathComponent(String(format:"%06d.json",raw.frame))))
+    let (item,trace)=piChipAutomatic(raw,width:frame.width,height:frame.height)
+    try require(stored==trace,"Chip projection receipt does not match raw OCR")
+    return item
 }
