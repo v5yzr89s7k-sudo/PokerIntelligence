@@ -4962,10 +4962,13 @@ func physicalSeatEvidence(
             // Named ordinary overlays remain owned by existing semantic handlers.
             // This path covers hidden-name/ANTE-obscured explicit execution.
             let hiddenNameFold = explicitFold && knownName(tracks[t],through:f-1) == nil
-            guard persistentSitout || hiddenNameFold else { continue }
+            let pendingAnte = normalized=="ANTE" && prior.normalizedLabel=="ANTE" &&
+                knownName(tracks[t],through:f-1)==nil && !tracks[t].hasFoldOrResult &&
+                tracks[t].membership.firstCardFrame==f-2
+            guard persistentSitout || hiddenNameFold || pendingAnte else { continue }
             let priorWasFold = prior.normalizedLabel == "FOLD" || prior.normalizedLabel == "FOLDR"
             tracks[t].pending = PhysicalSeatPendingFold(
-                firstMissing:f,actionFrame:priorWasFold ? f-1 : f,
+                firstMissing:f,actionFrame:pendingAnte ? f+1 : priorWasFold ? f-1 : f,
                 confirmationFrame:persistentSitout ? f+1 : f+2,
                 execution:persistentSitout ? "PERSISTENT_SITTING_OUT_AND_PHYSICAL_CARD_LOSS" : "EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS")
         }
@@ -4985,6 +4988,17 @@ func physicalSeatEvidence(
                   smallest > 0, largest-smallest <= tolerance,
                   !ids.contains(where:{ ["CALL","BET","RAISE","RAISER","ALLIN","DONTSHOW","WINNER","WINER"].contains(tracks[t].samples[$0]!.normalizedLabel) })
             else { continue }
+            if pending.actionFrame > pending.firstMissing {
+                guard start>=2, owned(start-2,hand), !winner(start-2),
+                      let a=tracks[t].samples[start-1],a.normalizedLabel=="ANTE",
+                      abs(a.stack-present.stack)<=tolerance,
+                      let marker=tracks[t].samples[pending.actionFrame],marker.normalizedLabel=="FOLD",
+                      !heroCanStillAct(ocr[pending.actionFrame-1].capture,seat:marker.label),
+                      !heroCanStillAct(ocr[f-1].capture,seat:marker.label),
+                      piUnresolvedUniquePair(ocr[start-2].capture,cards[start-2],a.label),
+                      piUnresolvedUniquePair(ocr[start-1].capture,cards[start-1],present.label)
+                else {continue}
+            }
             if pending.execution.hasPrefix("PERSISTENT") {
                 guard ids.allSatisfy({ tracks[t].samples[$0]!.normalizedLabel == "SITTINGOUT" }),
                       !heroCanStillAct(ocr[f-1].capture,seat:tracks[t].samples[f]!.label)
@@ -7284,7 +7298,7 @@ actor Recorder {
             actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
             frames:frames,committed:events,root:directory,
             firstConfirmation:first,lastConfirmation:last,closing:finishedCapture)
-        let unresolvedSeatActions = unresolvedNumericSeatActions(
+        let unresolvedSeatActions = physicalPlateActions(
             ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,
             committed:events,root:directory,firstConfirmation:first,lastConfirmation:last)
 
@@ -7577,7 +7591,7 @@ actor Recorder {
                 actions:localActions,ocr:localOCR,boards:localBoard,cards:localCardBacks,
                 frames:frames,committed:events,root:directory,
                 firstConfirmation:id,lastConfirmation:id).contains { $0.frame == id }
-            let freshUnresolvedSeat = unresolvedNumericSeatActions(
+            let freshUnresolvedSeat = physicalPlateActions(
                 ocr:localOCR,boards:localBoard,cards:localCardBacks,frames:frames,
                 committed:events,root:directory,firstConfirmation:id,lastConfirmation:id
             ).contains { $0.frame == id }
@@ -18729,7 +18743,7 @@ private func piUnresolvedUniquePair(_ capture:LocalOCRCapture,_ cards:FrameCardP
     return capture.lines.filter{$0.confidence>=0.8 && piUnresolvedStack(capture,$0) != nil && physicalCardPairAt(pairs[0],name:$0)}.count==1
 }
 
-func unresolvedNumericSeatActions(
+func physicalPlateActions(
     ocr:[LocalOCRFrame], boards:[LocalBoardObservation], cards:[FrameCardPairs],
     frames:[Frame], committed:[Event], root:URL, firstConfirmation:Int, lastConfirmation:Int
 ) -> [Event] {
@@ -18763,17 +18777,51 @@ func unresolvedNumericSeatActions(
         var members:[PhysicalSeatMembership]?
         for overlay in ocr[f-1].capture.lines where overlay.confidence>=0.8 {
             let action=completedActionLabel(overlay.text)
-            guard ["FOLD","BET","RAISE"].contains(action),
+            guard ["FOLD","CALL","BET","RAISE"].contains(action),
                   let older=piUnresolvedPlate(ocr[f-3].capture,overlay.x,overlay.y),
                   let before=piUnresolvedPlate(ocr[f-2].capture,overlay.x,overlay.y) else{continue}
             let token=before.text.trimmingCharacters(in:.whitespaces)
-            guard token.range(of:"^[0-9]{3,31}$",options:.regularExpression) != nil,
-                  older.text.trimmingCharacters(in:.whitespaces)==token else{continue}
+            let old=older.text.trimmingCharacters(in:.whitespaces)
+            let numeric=action != "CALL" && old==token && token.range(of:"^[0-9]{3,31}$",options:.regularExpression) != nil
+            let ante=action=="RAISE" && old=="ANTE" && token==old
+            let dots=action=="FOLD" && min(token.count,old.count)>=9 &&
+                ((token.hasSuffix("...") && old==String(token.dropLast())) ||
+                 (old.hasSuffix("...") && token==String(old.dropLast())))
+            let clipped=action=="CALL" && old.count>=10 && old.hasSuffix("...") &&
+                token.hasPrefix("'") && token.count>=9 && old.hasSuffix(String(token.dropFirst())) &&
+                (0...2).contains(old.count-token.count) && ocr[f-2].capture.lines.contains {
+                    $0.text=="TIME BANK" && $0.confidence>=0.8 &&
+                    abs($0.x-before.x)<0.09 && abs($0.y-before.y)<0.06
+                }
+            guard numeric || ante || dots || clipped else{continue}
             if members==nil {members=physicalSeatEvidence(ocr:Array(ocr.prefix(f-1)),board:Array(boards.prefix(f-1)),cards:Array(cards.prefix(f-1))).seats}
             let atSeat=(members ?? []).filter{$0.hand==hand && abs($0.x-overlay.x)<0.018 && abs($0.y-overlay.y)<0.018}
-            guard atSeat.count==1,let seat=atSeat.first,seat.dealtIn,seat.player==nil,seat.nameSourceFrames.isEmpty,
+            guard atSeat.count==1,let seat=atSeat.first,seat.dealtIn,
                   seat.foldActionFrame==nil,let firstCard=seat.firstCardFrame,firstCard<=f-2,firstCard>=1 else{continue}
-            let actor="UNKNOWN_"+seat.physicalSeatID
+            let named=dots || clipped
+            let actor=named ? (seat.player ?? "") : "UNKNOWN_"+seat.physicalSeatID
+            if named {
+                guard (actor==old || (dots && actor==token)),plausibleACRPlayerName(actor),
+                      seat.nameSourceFrames.count==2,seat.nameSourceFrames[0]>=firstCard,
+                      seat.nameSourceFrames[1]<=f-2,
+                      members?.filter({$0.hand==hand && $0.player==actor}).count==1 else{continue}
+            } else if seat.player != nil || !seat.nameSourceFrames.isEmpty {continue}
+            if !numeric {
+                guard ids.allSatisfy({boards[$0-1].visibleBoardCount==0}),
+                      ids.dropFirst().allSatisfy({n in
+                          let dt=frames[n-1].captured-frames[n-2].captured
+                          return dt>0 && dt<1.5
+                      }),ocr[f-1].sourceFingerprint != ocr[f-2].sourceFingerprint else{continue}
+            }
+            func allowed(_ p:String,_ n:Int)->Bool {
+                if numeric {return !plausibleACRPlayerName(p)}
+                if ante {return p=="ANTE"}
+                guard let firstName=seat.nameSourceFrames.first else{return false}
+                if n<firstName {return p=="ANTE"}
+                return p==actor || (dots && (p==old || p==token)) || (clipped && n==f-1 && p==token)
+            }
+            let route=numeric ? "UNRESOLVED_NUMERIC_NAMEPLATE" : (ante ? "ANTE_RAISE" : (dots ? "ELLIPSIS_FOLD" : "TIMER_CALL"))
+            let identity=named ? "SAME_HAND_STABLE_NAMEPLATE" : "NAME_UNRESOLVED"
             guard !(committed+output).contains(where:{event in
                 event.hand==hand && event.kind=="action" &&
                     (event.text==actor+" folds." ||
@@ -18786,7 +18834,7 @@ func unresolvedNumericSeatActions(
             guard prior.allSatisfy({n in
                 guard owned(n,hand),localWinnerSignals(ocr[n-1].capture.lines).isEmpty,
                       let plate=piUnresolvedPlate(ocr[n-1].capture,seat.x,seat.y),
-                      !plausibleACRPlayerName(plate.text),
+                      allowed(plate.text,n),
                       !["FOLD","FOLDR","DONTSHOW","WINNER","WINER"].contains(physicalSeatLabel(plate.text)),
                       !noShowAtSeat(ocr[n-1].capture,plate),
                       piUnresolvedUniquePair(ocr[n-1].capture,cards[n-1],plate) else{return false}
@@ -18823,7 +18871,7 @@ func unresolvedNumericSeatActions(
             let proofFrames=Array(Set(Array(firstCard...confirmed)+[seat.firstObservedFrame])).sorted()
             guard proofFrames.allSatisfy({original($0,hand)}) else{continue}
             let proofHashes=proofFrames.map{"\($0):\(ocr[$0-1].sourceFingerprint)"}.joined(separator:",")
-            let common="route=UNRESOLVED_NUMERIC_NAMEPLATE; observed_nameplate_token=\(token); nameplate_frames=\(f-2),\(f-1); " +
+            let common="route=\(route); observed_nameplate_token=\(token); nameplate_frames=\(f-2),\(f-1); " +
                 "canonical_name_NOT_ASSERTED; amount_verification=UNKNOWN; within_frame_order=UNKNOWN; display_order_is_not_execution_order; " +
                 "observed_stack=\(stacks[1])->\(stacks[2]) BB; membership=\(seat.membershipBasis); first_card_frame=\(firstCard); " +
                 "continuous_prior_card_frames=\(firstCard)...\(f-1); original_frames=\(proofFrames.map(String.init).joined(separator:",")); original_fingerprints=\(proofHashes)"
@@ -18832,12 +18880,12 @@ func unresolvedNumericSeatActions(
                 text=actor+" folds."
                 proof="PHYSICAL_SEAT_FOLD_CERTIFIED; actor=\(actor); physical_seat_id=\(seat.physicalSeatID); " +
                     "physical_action_frame=\(f); first_missing_cards_frame=\(f); confirmation_frame=\(confirmed); " +
-                    "execution=EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS; identity=NAME_UNRESOLVED; " +
+                    "execution=EXPLICIT_FOLD_AND_PHYSICAL_CARD_LOSS; identity=\(identity); " +
                     "stable_stack_tolerance_BB=0.01; other_live_physical_seats=\(continuing); "+common
             } else {
-                text=actor+(action=="BET" ? " bets (amount unverified)." : " raises (amount unverified).")
+                text=actor+(clipped ? " calls (amount unverified)." : action=="BET" ? " bets (amount unverified)." : " raises (amount unverified).")
                 proof="PHYSICAL_SEAT_ACTION_CERTIFIED; INDEPENDENT_FRAME_GROUP; actor=\(actor); physical_seat_id=\(seat.physicalSeatID); " +
-                    "action=\(action); identity=NAME_UNRESOLVED; physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
+                    "action=\(action); identity=\(identity); physical_overlay_frame=\(f); confirmation_frame=\(confirmed); " +
                     "action_board_count=\(boards[f-1].visibleBoardCount); confirmation_board_count=\(boards[confirmed-1].visibleBoardCount); "+common
             }
             output.append(Event(frame:confirmed,hand:hand,kind:"action",basis:"inferred",text:text,evidence:proof))
@@ -21009,14 +21057,17 @@ private func piSeatDebit(
     _ frames:[Frame],_ root:URL
 ) -> RecorderObservedWager? {
 
+    let route=piUnresolvedField(e,"route=")
+    let call=route=="TIMER_CALL"
+    let newChip=call || route=="ANTE_RAISE"
     guard f >= 3, e.frame == f+2,
           e.frame <= min(o.count,frames.count),
-          piUnresolvedField(e,"identity=") == "NAME_UNRESOLVED",
+          piUnresolvedField(e,"identity=") == (call ? "SAME_HAND_STABLE_NAMEPLATE" : "NAME_UNRESOLVED"),
           let seat = piUnresolvedField(e,"physical_seat_id="),
           let player = piUnresolvedField(e,"actor="),
-          player == "UNKNOWN_"+seat,
+          (call ? plausibleACRPlayerName(player) : player == "UNKNOWN_"+seat),
           let label = piUnresolvedField(e,"action="),
-          ["BET","RAISE"].contains(label),
+          (call ? label=="CALL" : ["BET","RAISE"].contains(label)),
           let token = piUnresolvedField(e,"observed_nameplate_token=")
     else { return nil }
 
@@ -21030,7 +21081,19 @@ private func piSeatDebit(
     let y = iy/10000
     let tol = Decimal(string:"0.01")!
 
-    guard let chip = piChip(o[f-1].capture,x,y),
+    func chipAt(_ c:LocalOCRCapture)->LocalOCRLine? {
+        if !newChip {return piChip(c,x,y)}
+        let fresh=c.lines.filter { l in
+            (0.075...0.20).contains(hypot(l.x-x,l.y-y)) &&
+            (0.25...0.75).contains(l.y) && physicalSeatNumber(l.text) != nil &&
+            piClear(o[f-2].capture,l) && piClear(o[f-3].capture,l) &&
+            !physicalSeatAnchors(c).contains(where:{a in
+                abs(a.0.x-l.x)<0.028 && a.0.y-l.y>0.025 && a.0.y-l.y<0.058
+            })
+        }
+        return fresh.count==1 && fresh[0].confidence>=0.8 ? fresh[0] : nil
+    }
+    guard let chip=chipAt(o[f-1].capture),
           let value = physicalSeatNumber(chip.text),
           value > 0
     else { return nil }
@@ -21056,11 +21119,11 @@ private func piSeatDebit(
         else { return nil }
 
         if i < f {
-            guard plate.text == token, piClear(c,chip)
+            guard plate.text == (call && i==f-2 ? player : token), piClear(c,chip)
             else { return nil }
         } else {
             guard completedActionLabel(plate.text) == label,
-                  let l = piChip(c,x,y),
+                  let l = chipAt(c),
                   abs(l.x-chip.x) < 0.015,
                   abs(l.y-chip.y) < 0.015,
                   physicalSeatNumber(l.text) == value
