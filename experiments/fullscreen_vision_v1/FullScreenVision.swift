@@ -21574,7 +21574,8 @@ private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
     let prior = audit.rows()
     let singles = prior + audit.displayAwards(excluding: prior)
     let existing = singles + audit.splitAwards(excluding: singles)
-    let rows = (existing + audit.allInReturns(boards:boards,cards:cards,excluding:existing)).sorted { $0.first_frame < $1.first_frame }
+    let baseRows = existing + audit.allInReturns(boards:boards,cards:cards,excluding:existing)
+    let rows = (baseRows + audit.matchedCredits(excluding:baseRows)).sorted { $0.first_frame < $1.first_frame }
     var checked = [Int:[String:Any]]()
     var output = [[String:Any]]()
     func proof(_ f:Int) -> [String:Any]? {
@@ -22363,3 +22364,101 @@ private struct PIEarlyPositionProjection {
     }
 }
 #endif
+
+
+// Stack credits only. Never allocate missing shares or convert chips to BB.
+private extension PISettlementAudit {
+    func matchedCredits(excluding prior:[PISettlementRow]) -> [PISettlementRow] {
+        let suffix = " WINNER overlay observed (payout unverified)."
+        let groups = Dictionary(grouping:e.filter{$0.kind=="result"},by:{$0.hand})
+        var added = [PISettlementRow]()
+        for h in groups.keys.sorted() {
+            guard let wins=groups[h], !prior.contains(where:{$0.hand==h}),
+                  wins.allSatisfy({$0.text.hasSuffix(suffix)}),
+                  let lo=wins.map({$0.frame}).min(), let hi=wins.map({$0.frame}).max(),
+                  lo>=5, hi-lo<=1, hi<o.count else {continue}
+            let end=hi+1
+            guard same((lo-4)...end,h),
+                  let pre=(lo-3...lo-2).last(where:{pot($0) != nil}),
+                  let main=pot(pre), main>0, pot(pre-1)==main,
+                  let sum=total(end), sum>0, total(end-1)==sum,
+                  (lo...end).allSatisfy({pot($0)==nil}),
+                  !e.contains(where:{$0.hand==h && $0.kind=="action" && $0.frame>pre && $0.frame<=end})
+            else {continue}
+            func sides(_ f:Int)->[Decimal]? {
+                let a=lines(f).filter{$0.text.hasPrefix("SidePot ")}
+                let v=a.compactMap{piSettlementBB(String($0.text.dropFirst(8)))}
+                return v.count==a.count && v.allSatisfy({$0>0}) ? v.sorted() : nil
+            }
+            guard let side=sides(pre), side.count<=2,
+                  (pre-1...end).allSatisfy({sides($0)==side}),
+                  abs(side.reduce(main,+)-sum)<=piSettlementTolerance,
+                  !side.isEmpty || wins.count==1 else {continue}
+            func chat(_ f:Int)->[String] {
+                lines(f).filter{(0.07...0.22).contains($0.x) && (0.01...0.16).contains($0.y)
+                    && $0.text.hasPrefix("Dealer: ") && $0.text.contains(" takes the ")}.map{$0.text}
+            }
+            let fresh=chat(end).filter { msg in
+                chat(end-1).filter{$0==msg}.count==1 &&
+                !(1...pre).contains(where:{chat($0).contains(msg)})
+            }
+            guard fresh.count==side.count+1, Set(fresh).count==fresh.count,
+                  fresh.filter({$0.contains(" takes the side pot ")}).count==side.count
+            else {continue}
+            var batch=[PISettlementRow](), chips=[LocalOCRLine]()
+            var paid=Decimal(0), used=Set<String>()
+            for w in wins {
+                let p=String(w.text.dropLast(suffix.count))
+                let prefix="Dealer: \(p) takes the "
+                let messages=fresh.filter{$0.hasPrefix(prefix)}
+                guard !p.isEmpty, !messages.isEmpty, used.insert(p).inserted,
+                      let a=name(pre,p), sameName(pre-1,p,a),
+                      let b=stack(pre,a), b>=0, stack(pre-1,a)==b,
+                      let c=stack(end,a), c>b, stack(end-1,a)==c,
+                      let first=(pre+1...w.frame).first(where:{stack($0,a)==c}),
+                      (pre..<first).allSatisfy({stack($0,a)==b}),
+                      (first...end).allSatisfy({stack($0,a)==c}),
+                      o[first-1].sourceFingerprint != o[pre-1].sourceFingerprint,
+                      let x=chip(end-1,a,c-b), let y=chip(end,a,c-b),
+                      piSettlementNear(x,y), clear(pre,y),
+                      !chips.contains(where:{piSettlementNear($0,y)})
+                else {break}
+                func label(_ f:Int)->String? {
+                    piSettlementOne(lines(f).filter{
+                        ($0.text=="WINNER" || $0.text=="WINER") &&
+                        abs($0.x-a.x)<0.035 && (0.032...0.098).contains($0.y-a.y)
+                    })?.text
+                }
+                guard let one=label(w.frame), let two=label(w.frame+1),
+                      one=="WINNER" || two=="WINNER" else {break}
+                var amount:Int?, message:String?
+                if side.isEmpty {
+                    guard noShowAtSeat(o[end-2].capture,a), noShowAtSeat(o[end-1].capture,a),
+                          let m=piSettlementOne(messages),
+                          m.hasPrefix(prefix+"pot "), m.hasSuffix(".") else {break}
+                    let raw=String(m.dropFirst(prefix.count+4).dropLast())
+                    guard raw.range(of:#"^[0-9]+(,[0-9]{3})*$"#,options:.regularExpression) != nil,
+                          let n=Int(raw.replacingOccurrences(of:",",with:"")),n>0 else {break}
+                    amount=n; message=m
+                } else {
+                    guard sameName(end-1,p,a), sameName(end,p,a),
+                          messages.allSatisfy({$0.hasPrefix(prefix+"main pot ") ||
+                              $0.hasPrefix(prefix+"side pot ")}) else {break}
+                }
+                chips.append(y)
+                paid += c-b
+                batch.append(PISettlementRow(hand:h,player:p,kind:"POT_AWARD_DISPLAY_CORROBORATED",
+                    first_frame:first,confirmed_frame:end,stack_before_bb:piSettlementString(b),
+                    stack_after_bb:piSettlementString(c),stack_change_bb:piSettlementString(c-b),
+                    displayed_amount_bb:piSettlementString(c-b),dealer_amount_chips:amount,
+                    dealer_message:message,related_bet_frame:nil,related_fold_confirmation:nil,
+                    evidence_frames:Array(pre-1...end)))
+            }
+            if batch.count==wins.count && abs(paid-sum)<=piSettlementTolerance &&
+                fresh.allSatisfy({m in used.contains(where:{m.hasPrefix("Dealer: \($0) takes the ")})}) {
+                added += batch
+            }
+        }
+        return added
+    }
+}
