@@ -1073,6 +1073,7 @@ func completedActionLabel(_ raw: String) -> String {
     if text == "RAISER" { return "RAISE" }
     if text == "ATI-IN" { return "ALL-IN" }
     if text == "ALI-IN" { return "ALL-IN" }
+    if text == "ANL-IN" { return "ALL-IN" }
     return text
 }
 
@@ -6404,7 +6405,7 @@ actor Recorder {
         let fingerprints = durableCommits.flatMap { $0.sourceFingerprints }
         let rows = piSettlementProjection(ocr: Array(localOCR.prefix(cursor)),
             events: events, wagers: recorderWagerEvidence,
-            fingerprints: fingerprints, root: directory)
+            fingerprints: fingerprints, root: directory, boards: Array(localBoard.prefix(cursor)), cards: Array(localCardBacks.prefix(cursor)))
         let data = try json([
             "schema": "PI_RECORDER_SETTLEMENT_LEDGER_V1",
             "through_frame": cursor,
@@ -21435,9 +21436,106 @@ private struct PISettlementAudit {
     func rows()->[PISettlementRow] { let r=refunds();return (r+awards(r)).sorted{$0.first_frame<$1.first_frame} }
 }
 
+// Unmatched portion of an all-in before the separate pot award.
+// This is an observation projection only; never creates an action.
+private extension PISettlementAudit {
+    func allInReturns(boards:[LocalBoardObservation], cards:[FrameCardPairs],
+        excluding existing:[PISettlementRow]) -> [PISettlementRow] {
+        guard boards.count==o.count, cards.count==o.count else { return [] }
+        var out=[PISettlementRow]()
+        for bet in e where bet.kind=="action" && bet.evidence.hasPrefix("ALL_IN_PHYSICAL_CERTIFIED; ") {
+            let h=bet.hand
+            guard let range=bet.text.range(of:" goes all-in (") else { continue }
+            let p=String(bet.text[..<range.lowerBound])
+            guard let debit=piSettlementOne(w.filter { $0.hand==h && $0.player==p &&
+                $0.overlay=="ALL-IN" && $0.matchedCommittedAction && $0.toFrame==bet.frame-2 }),
+                let amount=Decimal(string:debit.contributionBB), amount>0,
+                debit.fromFrame>=1, debit.toFrame==debit.fromFrame+1,
+                bet.frame<=o.count, same(debit.fromFrame...bet.frame,h),
+                debit.fromFingerprint==o[debit.fromFrame-1].sourceFingerprint,
+                debit.toFingerprint==o[debit.toFrame-1].sourceFingerprint,
+                bet.evidence.contains(debit.fromFingerprint), bet.evidence.contains(debit.toFingerprint),
+                let a=name(debit.fromFrame,p), stack(debit.fromFrame,a)==amount,
+                (debit.toFrame...bet.frame).allSatisfy({stack($0,a)==0}) else {continue}
+            // Locate the prior blind/wager at the same physical chip region.
+            func seatChips(_ f:Int)->[LocalOCRLine] {
+                lines(f).filter { l in
+                    (0.075...0.20).contains(hypot(l.x-a.x,l.y-a.y)) &&
+                    (0.25...0.75).contains(l.y) && piSettlementBB(l.text) != nil
+                }
+            }
+            guard let initial=piSettlementOne(seatChips(debit.fromFrame)),
+                  let prior=piSettlementBB(initial.text), prior>=0,
+                  let placed=piSettlementOne(seatChips(debit.toFrame)),
+                  let displayed=piSettlementBB(placed.text), displayed==prior+amount,
+                  piSettlementNear(initial,placed,0.025,0.025) else {continue}
+            // Each candidate is evaluated at its own confirmation cursor. Only
+            // a terminal opponent fold, never a later WINNER, authorizes this test.
+            let folds=e.filter { $0.hand==h && $0.kind=="action" && $0.frame>bet.frame && $0.text.hasSuffix(" folds.") }
+            for fold in folds {
+                let k=fold.frame
+                guard k>=bet.frame+2, k+3<=o.count,
+                    !e.contains(where:{$0.hand==h && $0.kind=="action" && $0.frame>bet.frame && $0.frame<=k && !$0.text.hasSuffix(" folds.")}) else {continue}
+                let opponent=String(fold.text.dropLast(" folds.".count))
+                guard opponent != p, let b=name(k-1,opponent), sameName(k-2,opponent,b),
+                    lines(k).filter({$0.text=="FOLD" && piSettlementNear($0,b)}).count==1,
+                    let bs=stack(k-1,b), stack(k,b)==bs else {continue}
+                func pairSet(_ f:Int)->[LocalCardPair]? {
+                    let i=f-1, x=boards[i], c=cards[i]
+                    guard x.frame==f, c.frame==f, x.hand==h, c.hand==h,
+                        x.sourceFingerprint==o[i].sourceFingerprint,
+                        c.sourceFingerprint==o[i].sourceFingerprint,
+                        x.visibleBoardCount==0 else{return nil}
+                    return c.pairs+(c.faceUpPairs ?? [])
+                }
+                guard same((k-2)...k,h),
+                    (k-2...k-1).allSatisfy({f in
+                        guard let ps=pairSet(f),ps.count==2 else{return false}
+                        return ps.filter{physicalCardPairAt($0,name:a)}.count==1 &&
+                            ps.filter{physicalCardPairAt($0,name:b)}.count==1
+                    }) else {continue}
+                let end=min(o.count-2,k+12)
+                guard k+2<=end else {continue}
+                for f in (k+2)...end {
+                    let c=f+2
+                    guard same(debit.fromFrame...c,h),
+                        !e.contains(where:{$0.hand==h && ($0.kind=="action" || $0.kind=="result") && $0.frame>k && $0.frame<=c}),
+                        (k...c).allSatisfy({n in
+                            guard let ps=pairSet(n),ps.count==1 else{return false}
+                            return physicalCardPairAt(ps[0],name:a)
+                        }),
+                        (f-2...c).allSatisfy({sameName($0,p,a)}),
+                        stack(f-2,a)==0,stack(f-1,a)==0,
+                        let credit=stack(f,a),credit>0,credit<=amount,
+                        (f...c).allSatisfy({stack($0,a)==credit}),
+                        let t0=total(f-1),let p0=pot(f-1),
+                        let t1=total(f), t0>=p0+displayed, p0>0,
+                        t1==pot(f),t1>p0,t0-t1==credit,
+                        total(f-2)==t0,pot(f-2)==p0,
+                        (f...c).allSatisfy({total($0)==t1 && pot($0)==t1}),
+                        let w0=chip(f-2,a,displayed),let w1=chip(f-1,a,displayed),
+                        piSettlementNear(w0,placed),piSettlementNear(w1,placed),
+                        (f...c).allSatisfy({clear($0,placed)}),
+                        (k...c).allSatisfy({!lines($0).contains{$0.text=="WINNER"}}),
+                        !existing.contains(where:{$0.hand==h && $0.player==p && $0.kind=="UNCALLED_RETURN"}),
+                        !out.contains(where:{$0.hand==h && $0.player==p}) else {continue}
+                    out.append(PISettlementRow(hand:h,player:p,kind:"UNCALLED_RETURN",
+                        first_frame:f,confirmed_frame:c,stack_before_bb:"0",
+                        stack_after_bb:piSettlementString(credit),stack_change_bb:piSettlementString(credit),
+                        displayed_amount_bb:piSettlementString(displayed),dealer_amount_chips:nil,
+                        dealer_message:nil,related_bet_frame:debit.toFrame,related_fold_confirmation:k,
+                        evidence_frames:Array(debit.fromFrame...bet.frame)+Array((k-2)...c)))
+                    break
+                }
+            }
+        }
+        return out
+    }
+}
+
 // No synthetic physical hash: older replays may have only derived images.
 private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
-    wagers: [RecorderObservedWager], fingerprints: [String], root: URL) -> [[String:Any]] {
+    wagers: [RecorderObservedWager], fingerprints: [String], root: URL, boards: [LocalBoardObservation], cards: [FrameCardPairs]) -> [[String:Any]] {
     let count = ocr.count
     guard count > 0, fingerprints.count == count,
           ocr.enumerated().allSatisfy({ $0.element.frame == $0.offset+1 &&
@@ -21449,7 +21547,8 @@ private func piSettlementProjection(ocr: [LocalOCRFrame], events: [Event],
     })
     let prior = audit.rows()
     let singles = prior + audit.displayAwards(excluding: prior)
-    let rows = (singles + audit.splitAwards(excluding: singles)).sorted { $0.first_frame < $1.first_frame }
+    let existing = singles + audit.splitAwards(excluding: singles)
+    let rows = (existing + audit.allInReturns(boards:boards,cards:cards,excluding:existing)).sorted { $0.first_frame < $1.first_frame }
     var checked = [Int:[String:Any]]()
     var output = [[String:Any]]()
     func proof(_ f:Int) -> [String:Any]? {
