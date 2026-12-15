@@ -6697,6 +6697,7 @@ actor Recorder {
 
         // Projection from the sole authoritative Recorder event log.
         // Never promote OCR candidates into this file.
+        let settlements = try publishSettlementLedger()
         let committedCurrentHand: String
         if let hand = localOCR.last.flatMap({ currentLocalHand($0.capture) }) {
             let accepted = events.filter { $0.hand == hand }
@@ -6943,6 +6944,7 @@ actor Recorder {
             lines.append(
                 "PROVENANCE: authoritative_checkpoint.json; OCR candidates are not committed actions."
             )
+            lines += piReadableSettlementLines(hand:hand,through:cursor,rows:settlements)
             committedCurrentHand = lines.joined(separator: "\n") + "\n"
         } else {
             committedCurrentHand =
@@ -7081,7 +7083,6 @@ actor Recorder {
         try Data(committedCurrentHand.utf8).write(
             to: directory.appendingPathComponent("current_hand.txt"),
             options: .atomic)
-        let settlements = try publishSettlementLedger()
         try publishHandArchives(settlements:settlements)
         try publishLateFoldIdentitySidecar()
         try publishIdentifiedHistories()
@@ -7119,6 +7120,31 @@ actor Recorder {
 
     // Existing Recorder remains the only authoritative writer.
     // Local OCR and remote AI cannot both own one recording session.
+    // This check can request a checkpoint only. The existing Recorder
+    // independently validates and commits the frame batch.
+    private func settlementReady(_ n: Int) -> Bool {
+        guard localSemanticOnly, cursor > 0, n > cursor,
+              frames.count == n, localOCR.count == n,
+              localBoard.count == n, localCardBacks.count == n,
+              let h = currentLocalHand(localOCR[n-1].capture) else { return false }
+        let seen = events.filter { $0.hand == h }
+        let terminal = piTerminalReturnFolds(actions:localActions,ocr:localOCR,
+            boards:localBoard,cards:localCardBacks,frames:frames,
+            committed:events,root:directory,first:n,last:n)
+        guard !terminal.isEmpty || seen.contains(where: {
+            $0.kind == "result" || $0.evidence.hasPrefix("ALL_IN_PHYSICAL_CERTIFIED; ")
+        }) else { return false }
+        var hashes = durableCommits.flatMap { $0.sourceFingerprints }
+        guard hashes.count == cursor else { return false }
+        hashes.append(contentsOf:localOCR.dropFirst(cursor).map { $0.sourceFingerprint })
+        let rows = piSettlementProjection(ocr:localOCR,events:seen + terminal,
+            wagers:recorderWagerEvidence,fingerprints:hashes,root:directory,
+            boards:localBoard,cards:localCardBacks)
+        return rows.contains {
+            ($0["hand"] as? String) == h && ($0["confirmed_frame"] as? Int) == n
+        }
+    }
+
     func commitLocalOCRThrough(_ end: Int) throws {
         try require(localSemanticOnly,
             "Local commit requires exclusive local-only mode")
@@ -7580,7 +7606,7 @@ actor Recorder {
                 !winnerPrecludesNewStreet(
                     $0,candidates:localCandidates,ocr:localOCR)
             }
-            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold || freshSeatFold || freshFrameGroup || freshUnresolvedSeat {
+            if !fresh.isEmpty || freshEpisode || freshWinner || freshStreet || freshCertifiedFolds || freshOpening || freshMixed || freshLaggedFold || freshNamedOpening || freshAllIn || freshRiverAllIn || freshFiveFrameAllIn || freshStaggered || freshPhysicalPreflopFold || freshSeatFold || freshFrameGroup || freshUnresolvedSeat || settlementReady(id) {
                 try commitLocalOCRThrough(id)
             } else {
                 try publish()
